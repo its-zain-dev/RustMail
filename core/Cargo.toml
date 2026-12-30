@@ -1,0 +1,25 @@
+[package]
+name = "rustmail-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = "0.10"
+ammonia = "4"
+base64 = "0.22"
+getrandom = "0.2"
+html-escape = "0.2"
+jni = "0.21"
+mailparse = "0.16"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"

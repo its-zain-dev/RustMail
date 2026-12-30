@@ -1,0 +1,110 @@
+# Google Cloud وFirebase
+
+## تسجيل الدخول وتفويض Gmail
+
+1. أنشئ مشروع Google Cloud وفعّل Gmail API وPub/Sub API وFirebase Cloud Messaging API. أضف Firebase إلى **المشروع نفسه** الذي يملك موضوع Watch.
+2. في Google Auth Platform اضبط Branding وAudience وData Access. أضف حسابات اختبار حقيقية واطلب النطاق `https://www.googleapis.com/auth/gmail.modify`. يستخدمه التطبيق للقراءة والإرسال وتعديل صندوق البريد. اعتمد نوع تطبيق Email client في وثائق المراجعة.
+3. أنشئ OAuth client من نوع Android بالحزمة `dev.rustmail` وبصمة SHA-1 لشهادة APK المراد تجربته. استخرج بصمة التصحيح عبر `./gradlew :app:signingReport`. أضف عميلًا لبصمة **Play App Signing** قبل اختبار نسخة مثبّتة من المتجر. تسجيل OAuth لحزمة Android لا يتطلب سرًا في APK.
+4. أنشئ OAuth client من نوع Web للحصول على Google ID token الذي يثبت هوية مالك الحساب عند تسجيل جهازه لدى خدمة الترحيل. استخدم **معرّف** العميل في التطبيق والخادم. يحتفظ Google Play Services بصلاحية Gmail الخاصة بالجهاز ولا يتلقى الترحيل رمز Gmail.
+
+## FCM وPub/Sub
+
+في Firebase، سجّل تطبيق Android للحزمة نفسها وأضف بصمات التوقيع اللازمة. اقرأ القيم العامة الأربعة من صفحة إعدادات تطبيق Firebase أو من `google-services.json`. يهيئ التطبيق Firebase برمجيًا من تلك القيم. ضع القيم التالية في `gradle.properties` الخاص بالمستخدم، أو في متغيرات البناء وGitHub Repository Variables.
+
+```properties
+FIREBASE_APP_ID=1:NUMBER:android:APP_ID
+FIREBASE_API_KEY=ANDROID_API_KEY
+FIREBASE_PROJECT_ID=PROJECT_ID
+FIREBASE_SENDER_ID=NUMBER
+GOOGLE_WEB_CLIENT_ID=WEB_OAUTH_ID.apps.googleusercontent.com
+WATCH_TOPIC=projects/PROJECT_ID/topics/rustmail-watch
+RELAY_URL=https://relay.example.org
+```
+
+أنشئ موضوع Pub/Sub وامنح Gmail حق النشر عليه. استخدم حساب خدمة مخصصًا لتوقيع طلبات Pub/Sub، بحساب تشغيل منفصل يملك إذن إرسال FCM.
+
+```sh
+gcloud services enable gmail.googleapis.com pubsub.googleapis.com fcm.googleapis.com
+gcloud pubsub topics create rustmail-watch
+gcloud pubsub topics add-iam-policy-binding rustmail-watch \
+  --member=serviceAccount:gmail-api-push@system.gserviceaccount.com \
+  --role=roles/pubsub.publisher
+gcloud iam service-accounts create rustmail-push
+gcloud iam service-accounts create rustmail-relay
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:rustmail-relay@$PROJECT_ID.iam.gserviceaccount.com" \
+  --role=roles/firebasecloudmessaging.admin
+gcloud iam service-accounts add-iam-policy-binding "rustmail-push@$PROJECT_ID.iam.gserviceaccount.com" \
+  --member="serviceAccount:service-$PROJECT_NUMBER@gcp-sa-pubsub.iam.gserviceaccount.com" \
+  --role=roles/iam.serviceAccountTokenCreator
+gcloud pubsub subscriptions create rustmail-delivery \
+  --topic=rustmail-watch \
+  --push-endpoint="https://relay.example.org/push" \
+  --push-auth-service-account="rustmail-push@$PROJECT_ID.iam.gserviceaccount.com" \
+  --push-auth-token-audience="https://relay.example.org/push" \
+  --min-retry-delay=10s --max-retry-delay=300s
+```
+
+يتطلب إنشاء الاشتراك أيضًا إذن `iam.serviceAccounts.actAs` على حساب الدفع. تحقق من إنشائه ومنح Pub/Sub service agent الأذونات الموضحة في وثائق اشتراكات الدفع. يتأكد الترحيل من توقيع Google واسم الخدمة و`aud` واسم الاشتراك قبل قبول الحدث.
+
+## تشغيل الترحيل
+
+شغّل خدمة Rust على Google Compute Engine مع حساب التشغيل `rustmail-relay` ونطاق VM ‏`cloud-platform` وقرص دائم مخصص لملف SQLite. اربط شهادة HTTPS لمضيف الترحيل باستخدام وكيل عكسي مثل Caddy. مرّر مسارات الخدمة إلى `127.0.0.1:3001` واسمح بمنفذ HTTPS من الشبكة. شغّل الخدمة بهوية نظام منفصلة وامنع تسجيل أجسام HTTP وترويسات التفويض. يتطلب تشغيل أكثر من نسخة مخزنًا مشتركًا وتصميم ترحيل موزع.
+
+```sh
+cargo build --release --locked -p rustmail-relay
+```
+
+احفظ المتغيرات التالية في ملف إعدادات مقروء فقط بواسطة مشغل الخدمة، ثم اضبطها في وحدة systemd. ولّد `RELAY_EMAIL_KEY` باستخدام `openssl rand -hex 32`. خزّن المفتاح في مخزن أسرار مناسب. تغييره يتطلب إعادة تسجيل الأجهزة.
+
+```dotenv
+RELAY_BIND=127.0.0.1:3001
+RELAY_DB=/var/lib/rustmail/relay.sqlite
+RELAY_EMAIL_KEY=REPLACE_WITH_RANDOM_HEX
+GOOGLE_WEB_CLIENT_ID=WEB_OAUTH_ID.apps.googleusercontent.com
+PUSH_AUDIENCE=https://relay.example.org/push
+PUSH_SERVICE_ACCOUNT=rustmail-push@PROJECT_ID.iam.gserviceaccount.com
+PUSH_SUBSCRIPTION=projects/PROJECT_ID/subscriptions/rustmail-delivery
+FIREBASE_PROJECT_ID=PROJECT_ID
+```
+
+إذا وضعت الملف التنفيذي في `/usr/local/bin/rustmail-relay`، استخدم وحدة `/etc/systemd/system/rustmail.service` بعد إنشاء مستخدم نظام باسم `rustmail` ووضع المتغيرات السابقة في `/etc/rustmail/relay.env`.
+
+```ini
+[Unit]
+Description=RustMail notification relay
+After=network-online.target
+
+[Service]
+User=rustmail
+Group=rustmail
+EnvironmentFile=/etc/rustmail/relay.env
+StateDirectory=rustmail
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/rustmail-relay
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+اضبط Caddy على المضيف نفسه وأشر بسجل DNS إلى عنوان VM. يشغّل `systemctl enable --now rustmail` الترحيل عند الإقلاع.
+
+```caddyfile
+relay.example.org {
+    reverse_proxy 127.0.0.1:3001
+}
+```
+
+يجب أن يعيد `GET /health` حالة 204. اختر «تفعيل الإشعارات الفورية» لكل حساب وأكّد نفس حساب Google. يجدد WorkManager الاشتراك قبل انتهاء الصلاحية بيوم، متى سمحت الشبكة والنظام. إذا انتهت عضوية جهاز في الترحيل بعد 90 يومًا من عدم التجديد، أعد تفعيل الإشعارات من الإعدادات. تُرسل إشارات FCM بالأولوية العادية وقد يؤخرها Doze. عند انقطاع الاتصال أو فقدان الإشارة، يستأنف العميل من مؤشر History المحلي.
+
+## قبل النشر
+
+- تحقّق من نطاق `gmail.modify` المقيّد ومن متطلبات OAuth للنشر الخارجي. أكمل التحقق من العلامة التجارية والنطاق وسياسة الخصوصية وقدّم فيديو يبرر استخدام Gmail لكل صلاحية. Google يحدد مدى الحاجة إلى تقييم أمني، ويتضمن ذلك مرور حدث Watch الوصفي وترحيله خارج الجهاز رغم عدم إرسال الرسائل أو OTP.
+- راجع [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy) و[متطلبات نطاقات Gmail](https://developers.google.com/workspace/gmail/api/auth/scopes). عبّئ Data safety بناءً على النشر الفعلي، بما فيه معرف Google ومعرف FCM وبيانات التوجيه والاحتفاظ في الترحيل.
+- اختر حزمة الإنتاج قبل تسجيل التطبيق. اضبط Play App Signing، وارفع AAB موقّعًا بمفتاح الرفع عبر مسار اختبار داخلي. يستهدف البناء Android 16 ‏(API 36) وفق متطلب التطبيقات الجديدة. راجع الجدول قبل النشر. [متطلبات مستوى API في Google Play](https://support.google.com/googleplay/android-developer/answer/11926878)
+- جرّب إزالة الحساب على جهاز اختباري وتأكد من إلغاء تسجيل الجهاز والـOAuth وحذف البيانات المحلية فعليًا. يتطلب إلغاء الربط اتصالًا، وقد تؤثر إعادة تفويض Gmail على أجهزة أخرى تستخدم عميل Google نفسه. وثّق آلية حذف التسجيلات وانتهاء صلاحيتها وسياسة النسخ الاحتياطي للخادم.

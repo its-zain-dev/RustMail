@@ -1,0 +1,12 @@
+/target/
+/build/
+.gradle/
+.kotlin/
+**/build/
+/.tooling/
+/local.properties
+**/google-services.json
+*.jks
+*.keystore
+.env
+*.sqlite*
