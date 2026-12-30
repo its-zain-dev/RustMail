@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GoogleLoginTest {
+    @Test fun onlyExplicitFirstSignInDelegatesChoiceToGoogle() {
+        assertNull(LoginTarget.First.forConsent().email)
+        assertEquals("account@example.org", LoginTarget.Account("account@example.org").forConsent().email)
+        for (target in listOf(null, LoginTarget.Picker)) {
+            assertEquals("missing_account", assertThrows(MailFault::class.java) { target.forConsent() }.code)
+        }
+        assertThrows(IllegalArgumentException::class.java) { LoginTarget.Account("  ") }
+    }
+
+    @Test fun internalErrorDoesNotClaimBadConfiguration() {
+        val error = googleFailure(8)
+        assertEquals(R.string.login_internal, error.message)
+        assertEquals(8, error.status)
+        assertFalse(googleFailure(CommonStatusCodes.CANCELED).setup)
+    }
+
     @Test fun emptyIntentReportsIncompleteAuthorizationForEitherResultCode() {
         for (ok in listOf(false, true)) {
             val error = assertThrows(MailFault::class.java) { readConsent<String>(ok, null) }

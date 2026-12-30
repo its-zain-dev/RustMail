@@ -2,18 +2,20 @@
 
 ## تسجيل الدخول وتفويض Gmail
 
-يكفي لتسجيل الدخول مشروع Google Cloud واحد وعميل OAuth من نوع Android. لا تحتاج إلى Firebase أو معرّف عميل Web لفتح صندوق الوارد.
+يختار المستخدم «المتابعة باستخدام Google» ويمنح صلاحية Gmail في واجهة Google. لتحديد حساب مختلف يختار «اختيار حساب آخر». عند إضافة حساب ثانٍ من الإعدادات يظهر اختيار الحساب صراحة.
+
+ينفّذ المطوّر الخطوات التالية مرة واحدة لكل مشروع وشهادة توقيع. يكفي لتسجيل الدخول مشروع Google Cloud واحد وعميل OAuth من نوع Android. لا تحتاج إلى Firebase أو معرّف عميل Web لفتح صندوق الوارد.
 
 1. فعّل [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) في المشروع.
 2. في Google Auth Platform أكمل [Branding](https://console.cloud.google.com/auth/branding) واضبط [Audience](https://console.cloud.google.com/auth/audience). لمشروع External في وضع Testing، أضف الحساب الذي ستختاره على الهاتف إلى Test users.
 3. في [Data Access](https://console.cloud.google.com/auth/scopes) أضف النطاق `https://www.googleapis.com/auth/gmail.modify`. يستخدمه التطبيق للقراءة والإرسال وتعديل صندوق البريد. اعتمد نوع تطبيق Email client في وثائق المراجعة.
 4. من [Clients](https://console.cloud.google.com/auth/clients) أنشئ عميل Android بالحزمة `dev.rustmail` وبصمة SHA-1 لشهادة **النسخة المثبتة**. لا يتطلب تسجيل عميل Android وضع سرّ في APK.
-5. أعد محاولة الدخول ووافق على صلاحية Gmail. يتحقق التطبيق من تطابق حساب Gmail مع الحساب المختار قبل حفظه على الجهاز.
+5. أعد محاولة الدخول ووافق على صلاحية Gmail. يقرأ التطبيق عنوان البريد من ملف Gmail الشخصي بواسطة رمز التفويض، ويتحقق من مطابقته للحساب عند تحديده مسبقًا.
 
 ### إذا لم يكتمل تسجيل الدخول
 
-- في أخطاء الإعداد يعرض التطبيق الحزمة وبصمة SHA-1. طابق القيمتين مع عميل Android، خصوصًا عند رمز Google رقم 10. يمكن قراءة البصمة أيضًا بالأمر `apksigner verify --print-certs RustMail.apk`.
-- قد يولّد GitHub Actions مفتاح تصحيح مختلفًا في كل بناء. لنسخة تطوير محلية نفّذ `./gradlew :app:signingReport`. أضف عميلًا منفصلًا لبصمة **Play App Signing** قبل اختبار نسخة المتجر.
+- في أخطاء الإعداد افتح «التفاصيل التقنية» لقراءة الحزمة وبصمة SHA-1. رمز Google رقم 8 يعني خطأ داخليًا عامًا وقد يظهر لأسباب متعددة. طابق القيمتين مع عميل Android، خصوصًا عند رمز Google رقم 10. يمكن قراءة البصمة أيضًا بالأمر `apksigner verify --print-certs RustMail.apk`.
+- يعرض ملخّص GitHub Actions اسم ملف APK وبصمته. قد يولّد GitHub Actions مفتاح تصحيح مختلفًا في كل بناء. إذا ضُبطت أسرار التوقيع الموضّحة في README، استخدم ملف `app-release.apk` الموقّع بالمفتاح نفسه في كل بناء للتجربة المباشرة. لنسخة تطوير محلية نفّذ `./gradlew :app:signingReport`. أضف عميلًا منفصلًا لبصمة **Play App Signing** قبل اختبار نسخة المتجر.
 - عند رفض الوصول من Google راجع قائمة مستخدمي الاختبار وسياسات المؤسسة. عند ظهور 403 من Gmail راجع تفعيل الواجهة والصلاحيات وحدود الاستخدام. لا تشارك رموز الوصول أو البريد الشخصي عند إرسال تقرير خطأ.
 
 ## FCM وPub/Sub

@@ -21,6 +21,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
 
+// Only a fresh, explicit first sign-in can delegate account choice to Google.
+// Lost activity results and cancelled account pickers must never use that fallback.
+internal sealed interface LoginTarget {
+    val email: String?
+    data object First : LoginTarget { override val email: String? = null }
+    data object Picker : LoginTarget { override val email: String? = null }
+    class Account(override val email: String) : LoginTarget {
+        init { require(email.isNotBlank()) }
+    }
+}
+
+internal fun LoginTarget?.forConsent(): LoginTarget = when (this) {
+    null, LoginTarget.Picker -> throw MailFault("missing_account")
+    else -> this
+}
+
 internal sealed interface LoginState {
     data object Idle : LoginState
     data object Picking : LoginState
@@ -33,11 +49,12 @@ internal sealed interface LoginState {
 }
 
 internal fun googleFailure(status: Int): LoginState.Failure = when (status) {
+    CommonStatusCodes.INTERNAL_ERROR -> LoginState.Failure(R.string.login_internal, status, setup = true)
     CommonStatusCodes.DEVELOPER_ERROR ->
         LoginState.Failure(R.string.login_config, status, setup = true)
     CommonStatusCodes.NETWORK_ERROR, CommonStatusCodes.TIMEOUT ->
         LoginState.Failure(R.string.login_network, status)
-    CommonStatusCodes.CANCELED, 12501 -> LoginState.Failure(R.string.login_interrupted, status, setup = true)
+    CommonStatusCodes.CANCELED, 12501 -> LoginState.Failure(R.string.login_interrupted, status)
     else -> LoginState.Failure(R.string.login_google_error, status, setup = true)
 }
 
@@ -48,7 +65,7 @@ internal fun loginFailure(code: String?): LoginState.Failure = when (code) {
     "storage_failure" -> LoginState.Failure(R.string.login_storage)
     "scope_denied" -> LoginState.Failure(R.string.login_scope)
     "authorization_required" -> LoginState.Failure(R.string.login_token)
-    "missing_result" -> LoginState.Failure(R.string.login_interrupted, setup = true)
+    "missing_result" -> LoginState.Failure(R.string.login_interrupted)
     "missing_account" -> LoginState.Failure(R.string.login_missing_account)
     else -> LoginState.Failure(R.string.login_google_error, setup = true)
 }
@@ -64,33 +81,39 @@ internal fun <T> readConsent(ok: Boolean, decode: (() -> T)?): T {
 internal class GoogleLogin : ViewModel() {
     var state by mutableStateOf<LoginState>(LoginState.Idle)
         private set
-    private var selectedEmail: String? = null
+    var target by mutableStateOf<LoginTarget?>(null)
+        private set
     private var refreshed = false
 
     fun dismiss() {
-        selectedEmail = null
+        target = null
         state = LoginState.Idle
-    }
-
-    fun choose() {
-        state = LoginState.Picking
     }
 
     fun failedToLaunch() {
         state = LoginState.Failure(R.string.login_play_services)
     }
 
+    fun start(mail: MailData, request: LoginTarget, available: Boolean) {
+        if (state != LoginState.Idle) return
+        target = request
+        refreshed = false
+        if (!available) return failedToLaunch()
+        if (request == LoginTarget.Picker) state = LoginState.Picking
+        else runLogin { authorize(mail, request.email) }
+    }
+
     fun selected(mail: MailData, email: String?) {
-        if (email.isNullOrBlank()) {
+        if (state != LoginState.Picking || email.isNullOrBlank()) {
+            target = LoginTarget.Picker
             state = loginFailure("missing_account")
             return
         }
-        selectedEmail = email
-        refreshed = false
+        target = LoginTarget.Account(email)
         runLogin { authorize(mail, email) }
     }
 
-    private suspend fun authorize(mail: MailData, email: String) {
+    private suspend fun authorize(mail: MailData, email: String?) {
         state = LoginState.Authorizing
         val result = withTimeout(45_000) { mail.authorize(email) }
         val resolution = result.pendingIntent
@@ -105,12 +128,12 @@ internal class GoogleLogin : ViewModel() {
     fun consent(mail: MailData, ok: Boolean, intent: Intent?) {
         runLogin {
             val result = readConsent(ok, intent?.let { response -> { mail.authorizationResult(response) } })
-            val email = selectedEmail ?: throw MailFault("missing_account")
+            val email = target.forConsent().email
             verify(mail, email, result)
         }
     }
 
-    private suspend fun verify(mail: MailData, email: String, result: AuthorizationResult) {
+    private suspend fun verify(mail: MailData, email: String?, result: AuthorizationResult) {
         state = LoginState.Verifying
         val account = try {
             mail.connect(result, email)
@@ -121,7 +144,7 @@ internal class GoogleLogin : ViewModel() {
             withTimeout(15_000) { mail.clearToken(stale) }
             return authorize(mail, email)
         }
-        selectedEmail = null
+        target = null
         MailEvents.changed()
         MailSync.enqueue(mail.context, account.id)
         state = LoginState.Connected

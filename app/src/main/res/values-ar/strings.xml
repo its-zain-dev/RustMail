@@ -25,7 +25,11 @@
     <string name="drafts">المسودات</string>
     <string name="message">الرسالة</string>
     <string name="back">رجوع</string>
-    <string name="welcome">اربط حساب Google لفتح صندوق الوارد.</string>
+    <string name="welcome">اسمح لـ RustMail بقراءة رسائل Gmail وإرسالها وإدارتها. يتم تسجيل الدخول لدى Google.</string>
+    <string name="continue_google">المتابعة باستخدام Google</string>
+    <string name="choose_another">اختيار حساب آخر</string>
+    <string name="login_details">التفاصيل التقنية</string>
+    <string name="login_internal">حدث خطأ داخلي لدى Google. حاول لاحقًا، وإذا استمر الخطأ تواصل مع مطوّر التطبيق.</string>
     <string name="add_google">إضافة حساب Google</string>
     <string name="search">البحث على الجهاز</string>
     <string name="refresh">مزامنة</string>

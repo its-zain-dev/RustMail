@@ -25,7 +25,11 @@
     <string name="drafts">Drafts</string>
     <string name="message">Message</string>
     <string name="back">Back</string>
-    <string name="welcome">Connect a Google account to open your inbox.</string>
+    <string name="welcome">Allow RustMail to read, send and manage your Gmail messages. Google handles sign-in.</string>
+    <string name="continue_google">Continue with Google</string>
+    <string name="choose_another">Choose another account</string>
+    <string name="login_details">Technical details</string>
+    <string name="login_internal">Google reported an internal error. Try again later. If the problem continues, contact the app developer.</string>
     <string name="add_google">Add Google account</string>
     <string name="search">Search on device</string>
     <string name="refresh">Sync</string>

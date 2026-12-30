@@ -32,6 +32,18 @@ class DeviceTest {
         assertNull(matchingRule(rules + web.copy(account = "account-b"), CHROME, CHROME_CERT, "login.example.org", "https"))
     }
 
+    @Test fun singleGoogleRequestOnlyAsksForMailAndKeepsReauthorizationPinned() {
+        val data = InstrumentationRegistry.getInstrumentation().targetContext.mail
+        val initial = data.gmailRequest(LoginTarget.First.email)
+        assertNull(initial.account)
+        assertEquals(listOf("https://www.googleapis.com/auth/gmail.modify"), initial.requestedScopes.map { it.scopeUri })
+        assertFalse(initial.isOfflineAccessRequested)
+        val again = data.gmailRequest(LoginTarget.Account("account@example.org").email)
+        assertEquals("account@example.org", again.account?.name)
+        assertEquals("com.google", again.account?.type)
+        assertEquals(initial.requestedScopes, again.requestedScopes)
+    }
+
     @Test fun interruptedGoogleConsentSurvivesActivityRecreation() {
         androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -45,7 +57,7 @@ class DeviceTest {
                 assertEquals(R.string.login_interrupted, (login.state as LoginState.Failure).message)
                 login.dismiss()
                 assertEquals(LoginState.Idle, login.state)
-                login.choose()
+                login.start(activity.mail, LoginTarget.Picker, available = true)
                 login.selected(activity.mail, null)
                 assertEquals(R.string.login_missing_account, (login.state as LoginState.Failure).message)
                 assertTrue(signingFingerprint(activity)!!.matches(Regex("([A-F0-9]{2}:){19}[A-F0-9]{2}")))

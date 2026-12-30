@@ -38,6 +38,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
@@ -152,15 +154,12 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun selectGoogle() {
+    private fun selectGoogle(request: LoginTarget) {
         if (login.state != LoginState.Idle) return
         val services = GoogleApiAvailability.getInstance()
         val status = services.isGooglePlayServicesAvailable(this)
-        if (status != ConnectionResult.SUCCESS) {
-            login.failedToLaunch()
-            return
-        }
-        login.choose()
+        login.start(mail, request, available = status == ConnectionResult.SUCCESS)
+        if (login.state != LoginState.Picking) return
         try {
             pickAccount.launch(AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"),
                 null, null, null, null))
@@ -204,18 +203,25 @@ class MainActivity : FragmentActivity() {
                         Text(stringResource(state.message))
                         state.status?.let { Text(stringResource(R.string.login_status, it)) }
                         if (state.setup) {
-                            Text(stringResource(R.string.login_setup))
-                            val fingerprint = remember { signingFingerprint(this@MainActivity) }
-                            if (fingerprint != null) SelectionContainer {
-                                Text("\u200E$packageName\n\u200ESHA-1  $fingerprint", style = MaterialTheme.typography.bodySmall)
+                            var details by remember(state) { mutableStateOf(false) }
+                            TextButton(onClick = { details = !details }) {
+                                Text(stringResource(R.string.login_details))
+                            }
+                            if (details) {
+                                Text(stringResource(R.string.login_setup))
+                                val fingerprint = remember { signingFingerprint(this@MainActivity) }
+                                if (fingerprint != null) SelectionContainer {
+                                    Text("\u200E$packageName\n\u200ESHA-1  $fingerprint", style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
                     }
                 },
                 confirmButton = {
                     TextButton(onClick = {
+                        val request = login.target ?: LoginTarget.Picker
                         login.dismiss()
-                        selectGoogle()
+                        selectGoogle(request)
                     }) { Text(stringResource(R.string.login_retry)) }
                 },
                 dismissButton = { TextButton(onClick = login::dismiss) { Text(stringResource(R.string.cancel)) } }
@@ -317,7 +323,7 @@ class MainActivity : FragmentActivity() {
         BackHandler(page != "mail", goBack)
         Scaffold(snackbarHost = { SnackbarHost(snack) }, containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                TopAppBar(title = {
+                if (page != "mail" || accounts.isNotEmpty()) TopAppBar(title = {
                     if (page == "mail") {
                         Box {
                             TextButton(onClick = { accountMenu = true }) {
@@ -366,11 +372,23 @@ class MainActivity : FragmentActivity() {
                         draft = it; target = account.id; detail = null; page = "compose"
                     } }
                     else -> if (accounts.isEmpty()) {
-                        Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.align(Alignment.Center).widthIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()).padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            androidx.compose.foundation.Image(painterResource(R.drawable.ic_mail), null,
+                                modifier = Modifier.size(72.dp))
                             Text("RustMail", style = MaterialTheme.typography.displaySmall)
-                            Text(stringResource(R.string.welcome), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Button(onClick = ::selectGoogle) { Text(stringResource(R.string.add_google)) }
+                            Text(stringResource(R.string.welcome), textAlign = TextAlign.Center,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Button(onClick = { selectGoogle(LoginTarget.First) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                                Text(stringResource(R.string.continue_google))
+                            }
+                            TextButton(onClick = { selectGoogle(LoginTarget.Picker) }) {
+                                Text(stringResource(R.string.choose_another))
+                            }
+                            TextButton(onClick = { page = "settings" }) { Text(stringResource(R.string.settings)) }
                         }
                     } else {
                         Column(Modifier.fillMaxSize()) {
@@ -765,7 +783,7 @@ class MainActivity : FragmentActivity() {
         val settingsState = change + event
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = ::selectGoogle) { Text(stringResource(R.string.add_google)) }
+            Button(onClick = { selectGoogle(LoginTarget.Picker) }) { Text(stringResource(R.string.add_google)) }
             SwitchRow(stringResource(R.string.amoled), darkAmoled) { checked ->
                 darkAmoled = checked; mail.prefs.edit().putBoolean("amoled", checked).apply()
             }
@@ -806,7 +824,7 @@ class MainActivity : FragmentActivity() {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = { ruleAccount = account }) { Text(stringResource(R.string.trusted_targets)) }
                     TextButton(onClick = { labelAccount = account }) { Text(stringResource(R.string.new_label)) }
-                    TextButton(onClick = { login.selected(mail, account.email) }) { Text(stringResource(R.string.reauthorize)) }
+                    TextButton(onClick = { selectGoogle(LoginTarget.Account(account.email)) }) { Text(stringResource(R.string.reauthorize)) }
                     TextButton(onClick = { unlink = account }) { Text(stringResource(R.string.unlink)) }
                     if (mail.pushConfigured()) {
                         TextButton(onClick = { perform {

@@ -147,15 +147,18 @@ internal class MailData(val context: Context) {
         MailAccount(it.getString("id"), it.getString("email"))
     }
 
-    suspend fun authorize(email: String? = null): AuthorizationResult {
+    internal fun gmailRequest(email: String?): AuthorizationRequest {
         val request = AuthorizationRequest.builder().setRequestedScopes(scopes)
         if (email != null) request.setAccount(Account(email, "com.google"))
-        return authorization.authorize(request.build()).await()
+        return request.build()
     }
+
+    suspend fun authorize(email: String?): AuthorizationResult =
+        authorization.authorize(gmailRequest(email)).await()
 
     fun authorizationResult(intent: android.content.Intent) = authorization.getAuthorizationResultFromIntent(intent)
 
-    suspend fun connect(result: AuthorizationResult, email: String): MailAccount {
+    suspend fun connect(result: AuthorizationResult, email: String?): MailAccount {
         val token = result.accessToken?.takeIf { it.isNotBlank() } ?: throw MailFault("authorization_required")
         if (!result.grantedScopes.containsAll(scopes.map { it.scopeUri })) throw MailFault("scope_denied")
         val connected = call("connect", "token" to token, "email" to email) as JSONObject

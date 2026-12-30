@@ -24,6 +24,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 - APK التجريبي موقّع بمفتاح Debug. يجب تسجيل بصمة SHA-1 لهذا المفتاح في عميل OAuth حتى يسمح Google بتفويض Gmail.
 - AAB الإصدار غير موقّع افتراضيًا. عيّن `ANDROID_KEYSTORE` و`ANDROID_STORE_PASSWORD` و`ANDROID_KEY_ALIAS` و`ANDROID_KEY_PASSWORD` لتوقيع الحزمة باستخدام مفتاح رفع Play. استخدم مسارًا مطلقًا لملف المفتاح.
-- تستخدم GitHub Actions نفس أوامر البناء وتنشر APK وAAB وحزمة اختبارات Android كملفات تنزيل. لتوقيع حزمة CI، احفظ المفتاح بصيغة Base64 في `ANDROID_KEYSTORE_BASE64` وبيانات التوقيع في أسرار المستودع بالأسماء أعلاه. تبقى حزم طلبات السحب غير موقعة للإصدار. يشغل مسار مستقل اختبارات Android على محاكي يدعم KVM.
+- تستخدم GitHub Actions نفس أوامر البناء وتنشر APK وAAB وحزمة اختبارات Android كملفات تنزيل. لإنتاج ملف `app-release.apk` أيضًا بتوقيع ثابت مع الحزمة، احفظ المفتاح بصيغة Base64 في `ANDROID_KEYSTORE_BASE64` وبيانات التوقيع في أسرار المستودع بالأسماء أعلاه. تبقى حزم طلبات السحب غير موقعة للإصدار. يشغل مسار مستقل اختبارات Android على محاكي يدعم KVM.
 - [إعداد Google Cloud وFirebase والنشر](docs/GOOGLE-CLOUD.md)
 - [الاختبارات وقياس الأداء](docs/TESTING.md)
