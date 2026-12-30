@@ -41,7 +41,9 @@ jobs:
       - name: Install Cargo NDK
         run: cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build APK, instrumented tests and AAB
+        id: android
         env:
+          ANDROID_OAUTH_SHA1: ${{ vars.ANDROID_OAUTH_SHA1 }}
           ANDROID_KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
           ANDROID_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_STORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_ALIAS || '' }}
@@ -57,26 +59,39 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE"
           fi
           ./gradlew "${tasks[@]}"
-          digest=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
-            awk '/Signer #1 certificate SHA-1 digest/ {print toupper($NF)}')
-          [[ "$digest" =~ ^[0-9A-F]{40}$ ]]
-          {
-            echo "### Android OAuth · dev.rustmail"
-            echo "APK: \`$(basename "$apk")\`"
-            echo "SHA-1: \`$(echo "$digest" | sed -E 's/(..)/\1:/g; s/:$//')\`"
-            if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
-              echo "Temporary debug certificate. Use a signed release APK for a stable OAuth configuration."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            fingerprint=$(scripts/verify-android-signer.sh "$apk" "$ANDROID_OAUTH_SHA1")
+            echo 'signed=true' >> "$GITHUB_OUTPUT"
+            echo "Direct install · app-release.apk · SHA-1 $fingerprint" >> "$GITHUB_STEP_SUMMARY"
+          else
+            fingerprint=$(scripts/verify-android-signer.sh "$apk")
+            {
+              echo "### Temporary CI signature · dev.rustmail"
+              echo "For Gmail, use a signed APK from [Releases]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases)."
+              echo "This run's debug APK uses a temporary certificate. SHA-1 $fingerprint"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload signed APK for direct installs
+        if: steps.android.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
         with:
-          name: rustmail-android
+          name: rustmail-signed-apk
+          if-no-files-found: error
+          path: app/build/outputs/apk/release/app-release.apk
+      - name: Upload app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustmail-bundle
+          if-no-files-found: error
+          path: app/build/outputs/bundle/release/*.aab
+      - name: Upload test binaries separately
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustmail-ci-tests-only-temporary-signature
           if-no-files-found: error
           path: |
             app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/androidTest/debug/*.apk
-            app/build/outputs/bundle/release/*.aab
 
   device-tests:
     runs-on: ubuntu-latest

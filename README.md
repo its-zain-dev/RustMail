@@ -1,5 +1,9 @@
 # RustMail
 
+[تحميل RustMail 0.2.0 التجريبي لأجهزة Android](https://github.com/its-zain-dev/RustMail/releases/download/v0.2.0-beta.1/RustMail-0.2.0.apk) · [الإصدارات وبصمات التوقيع](https://github.com/its-zain-dev/RustMail/releases)
+
+للتحديث استخدم APK من سلسلة التوقيع نفسها. ملفات الاختبار في Actions تحمل شهادة مؤقتة تتغيّر بين عمليات البناء، وقد يفشل تسجيل Gmail معها. عند اختلاف التوقيع لا تحذف التطبيق قبل التأكد من حفظ المسودات والبيانات المحلية.
+
 عميل Gmail أصلي لأجهزة Android 8.0 فأحدث، بواجهة Compose عربية وإنجليزية ونواة Rust. الحزمة الحالية `dev.rustmail`.
 
 - Rust يدير Gmail API وTokio وSQLite، مع تشفير محتوى الصفوف باستخدام AES-256-GCM ومفتاح ملفوف بواسطة Android Keystore. يعرض التطبيق الذاكرة المحلية أولًا، ويحمّل نص الرسائل والمرفقات عند الطلب.
@@ -36,6 +40,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 - APK التجريبي موقّع بمفتاح Debug. يجب تسجيل بصمة SHA-1 لهذا المفتاح في عميل OAuth حتى يسمح Google بتفويض Gmail.
 - AAB الإصدار غير موقّع افتراضيًا. عيّن `ANDROID_KEYSTORE` و`ANDROID_STORE_PASSWORD` و`ANDROID_KEY_ALIAS` و`ANDROID_KEY_PASSWORD` لتوقيع الحزمة باستخدام مفتاح رفع Play. استخدم مسارًا مطلقًا لملف المفتاح.
-- تستخدم GitHub Actions نفس أوامر البناء وتنشر APK وAAB وحزمة اختبارات Android كملفات تنزيل. لإنتاج ملف `app-release.apk` أيضًا بتوقيع ثابت مع الحزمة، احفظ المفتاح بصيغة Base64 في `ANDROID_KEYSTORE_BASE64` وبيانات التوقيع في أسرار المستودع بالأسماء أعلاه. تبقى حزم طلبات السحب غير موقعة للإصدار. يشغل مسار مستقل اختبارات Android على محاكي يدعم KVM.
+- تستخدم GitHub Actions نفس أوامر البناء وتنشر APK وAAB وحزمة اختبارات Android كملفات تنزيل. لإنتاج ملف `app-release.apk` أيضًا بتوقيع ثابت مع الحزمة، احفظ المفتاح بصيغة Base64 في `ANDROID_KEYSTORE_BASE64` وبيانات التوقيع في أسرار المستودع بالأسماء أعلاه. تظهر نسخة التثبيت الموقّعة في `rustmail-signed-apk` فقط عند ضبط الأسرار. يمكن ضبط متغيّر المستودع `ANDROID_OAUTH_SHA1` ببصمة عميل Android المسجّل للتثبيت المباشر لإيقاف رفع نسخة موقّعة بشهادة مختلفة. تبقى حزم طلبات السحب غير موقعة للإصدار. يشغل مسار مستقل اختبارات Android على محاكي يدعم KVM.
 - [إعداد Google Cloud وFirebase والنشر](docs/GOOGLE-CLOUD.md)
 - [الاختبارات وقياس الأداء](docs/TESTING.md)
