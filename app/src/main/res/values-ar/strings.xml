@@ -67,7 +67,7 @@
     <string name="sync_attention">تحتاج المزامنة إلى مراجعة. تحقق من صلاحية الحساب أو حاول المزامنة مجددًا.</string>
     <string name="notifications">إشعارات البريد</string>
     <string name="auto_otp">اكتشاف رموز التحقق</string>
-    <string name="trusted_targets">الجهات الموثوقة للتعبئة التلقائية</string>
+    <string name="trusted_targets">مطابقات مخصصة</string>
     <string name="new_label">تصنيف جديد</string>
     <string name="reauthorize">إعادة الربط</string>
     <string name="unlink">إلغاء ربط الحساب</string>
@@ -79,7 +79,7 @@
     <string name="domain">اسم النطاق الكامل</string>
     <string name="package_name">اسم حزمة Android</string>
     <string name="sender">عنوان المرسل الكامل</string>
-    <string name="rule_help">أضف الجهة التي تثق بها وعنوان المرسل الذي يصدر رموزها. تتحقق التعبئة التلقائية من الاثنين.</string>
+    <string name="rule_help">تتم المطابقة تلقائيًا عند تطابق النطاقات. القاعدة المخصصة تقيّد هذه الجهة بالمرسل والحساب المحددين. أضف الجهات الموثوقة فقط.</string>
     <string name="invalid_target">أدخل عنوان مرسل صالحًا وجهة موثوقة ومثبّتة.</string>
     <string name="login_authorizing">جارٍ طلب صلاحية الوصول إلى Gmail…</string>
     <string name="login_verifying">جارٍ التحقق من حساب Gmail…</string>
@@ -97,4 +97,15 @@
     <string name="login_retry">إعادة المحاولة</string>
     <string name="login_status">رمز الخطأ %1$d</string>
     <string name="login_setup">للمطوّر: سجّل اسم الحزمة وبصمة SHA-1 أدناه في Google Cloud، وأضف الحساب إلى Test users إذا كان المشروع في وضع الاختبار.</string>
+    <string name="fetch_code">جلب الرمز · RustMail</string>
+    <string name="otp_checking">جارٍ البحث في رسائل Gmail الحديثة…</string>
+    <string name="otp_verifying">جارٍ التحقق من الجهة…</string>
+    <string name="otp_choose">أي حساب استلم الرمز؟</string>
+    <string name="otp_missing">ما لقينا رمزًا واحدًا جديدًا يطابق هذه الجهة خلال آخر خمس دقائق. إذا كانت الرسالة في الطريق، أعد المحاولة.</string>
+    <string name="otp_title">التعبئة التلقائية للرموز</string>
+    <string name="otp_active">خدمة RustMail مفعّلة للتعبئة في Android</string>
+    <string name="otp_explain">فعّل حسابًا أدناه، ثم اضغط «جلب الرمز» عند حقل تحقق متوافق. يفحص RustMail بريدك مباشرة ويتحقق من المرسل والجهة.</string>
+    <string name="otp_chrome">في إعدادات Chrome، افتح «خدمات الملء التلقائي» واختر استخدام خدمة أخرى إذا ظهر الخيار. أعد تشغيل Chrome إذا طُلب منك ذلك.</string>
+    <string name="otp_switch_note">يستخدم Android خدمة تعبئة واحدة في كل مرة. اختيار RustMail قد يحلّ محل مدير كلمات المرور في التعبئة.</string>
+    <string name="otp_advanced">مطابقات مخصصة (اختياري)</string>
 </resources>

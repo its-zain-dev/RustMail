@@ -18,6 +18,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".OtpFillActivity" android:exported="false" android:excludeFromRecents="true"
+            android:theme="@style/OtpPrompt" />
         <service android:name=".MailPush" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>

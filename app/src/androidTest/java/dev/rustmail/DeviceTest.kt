@@ -21,15 +21,49 @@ class DeviceTest {
         val web = OtpRule(CHROME, CHROME_CERT, "login.example.org", "code@example.org", "account-a")
         val native = OtpRule("org.example.demo", "cert-a", "", "code@example.org", "account-a")
         val rules = listOf(web, native)
-        assertEquals(web, matchingRule(rules, CHROME, CHROME_CERT, "login.example.org", "https"))
-        assertNull(matchingRule(rules, CHROME, CHROME_CERT, "login.example.org.attacker.net", "https"))
-        assertNull(matchingRule(rules, CHROME, CHROME_CERT, "login.example.org", "http"))
-        assertNull(matchingRule(rules, CHROME, "other", "login.example.org", "https"))
-        assertNull(matchingRule(rules, CHROME, CHROME_CERT, null, null))
-        assertEquals(native, matchingRule(rules, native.packageName, native.signature, null, null))
-        assertNull(matchingRule(rules, native.packageName, "new-cert", null, null))
-        assertNull(matchingRule(rules, native.packageName, native.signature, "login.example.org", "https"))
-        assertNull(matchingRule(rules + web.copy(account = "account-b"), CHROME, CHROME_CERT, "login.example.org", "https"))
+        assertEquals(web, destination(rules, CHROME, CHROME_CERT, "login.example.org", "https")?.pin)
+        assertFalse("example.org" in destination(rules, CHROME, CHROME_CERT, "login.example.org.attacker.net", "https")!!.issuers)
+        assertNull(destination(rules, CHROME, CHROME_CERT, "login.example.org", "http"))
+        assertNull(destination(rules, CHROME, "other", "login.example.org", "https"))
+        assertNull(destination(rules, CHROME, CHROME_CERT, null, null))
+        assertEquals(native, destination(rules, native.packageName, native.signature, null, null)?.pin)
+        assertNull(destination(rules, native.packageName, "new-cert", null, null))
+        assertNull(destination(rules, native.packageName, native.signature, "login.example.org", "https"))
+        assertNull(destination(rules + web.copy(account = "account-b"), CHROME, CHROME_CERT, "login.example.org", "https"))
+    }
+
+    @Test fun buildsLockedDatasetForAndroidWithoutStoringASecretInTheSuggestion() {
+        androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val destination = destination(emptyList(), CHROME, CHROME_CERT, "www.canva.com", "https")!!
+                val fields = (1..6).map { android.widget.EditText(activity).autofillId }
+                for (ids in listOf(fields.take(1), fields)) {
+                    val target = FillTarget(ids, destination, 6)
+                    val key = FillTickets.issue(target)
+                    assertEquals(target, FillTickets.take(key))
+                    assertNull(FillTickets.take(key))
+                    val response = activity.otpOffer(target, null)
+                    val parcel = android.os.Parcel.obtain()
+                    try {
+                        response.writeToParcel(parcel, 0)
+                        parcel.setDataPosition(0)
+                        assertNotNull(android.service.autofill.FillResponse.CREATOR.createFromParcel(parcel))
+                    } finally {
+                        parcel.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun autofillEndpointIsPrivateAndRequiresAValidRequest() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val intent = android.content.Intent(context, OtpFillActivity::class.java)
+        val component = android.content.ComponentName(context, OtpFillActivity::class.java)
+        assertFalse(context.packageManager.getActivityInfo(component, 0).exported)
+        androidx.test.core.app.ActivityScenario.launchActivityForResult<OtpFillActivity>(intent).use {
+            assertEquals(android.app.Activity.RESULT_CANCELED, it.result.resultCode)
+        }
     }
 
     @Test fun singleGoogleRequestOnlyAsksForMailAndKeepsReauthorizationPinned() {

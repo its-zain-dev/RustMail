@@ -67,7 +67,7 @@
     <string name="sync_attention">Sync needs attention. Check access to this account or sync again.</string>
     <string name="notifications">Mail notifications</string>
     <string name="auto_otp">Detect verification codes</string>
-    <string name="trusted_targets">Trusted Autofill targets</string>
+    <string name="trusted_targets">Custom matches</string>
     <string name="new_label">New label</string>
     <string name="reauthorize">Reconnect</string>
     <string name="unlink">Unlink account</string>
@@ -79,7 +79,7 @@
     <string name="domain">Exact domain</string>
     <string name="package_name">Android package name</string>
     <string name="sender">Exact sender address</string>
-    <string name="rule_help">Add a destination you trust and the sender that issues its codes. Autofill checks both.</string>
+    <string name="rule_help">Most matching domains need no setup. A custom rule limits this destination to the exact sender and account. Only add pairs you trust.</string>
     <string name="invalid_target">Enter a valid sender and an installed, trusted target.</string>
     <string name="login_authorizing">Requesting Gmail access…</string>
     <string name="login_verifying">Checking your Gmail account…</string>
@@ -97,4 +97,15 @@
     <string name="login_retry">Try again</string>
     <string name="login_status">Error code %1$d</string>
     <string name="login_setup">For the app developer: register this package and SHA-1 in Google Cloud. In testing mode, add the account to Test users.</string>
+    <string name="fetch_code">Get code · RustMail</string>
+    <string name="otp_checking">Checking recent Gmail messages…</string>
+    <string name="otp_verifying">Checking the destination…</string>
+    <string name="otp_choose">Which account received the code?</string>
+    <string name="otp_missing">No unique, unused code matched this destination in the last five minutes. If the email is still on its way, try again.</string>
+    <string name="otp_title">Auto OTP</string>
+    <string name="otp_active">RustMail is your Android Autofill service</string>
+    <string name="otp_explain">Enable an account below. In a compatible field, tap Get code. RustMail checks Gmail directly and verifies the sender and destination.</string>
+    <string name="otp_chrome">In Chrome, open Settings → Autofill services and choose another service if available. Restart Chrome if prompted.</string>
+    <string name="otp_switch_note">Android uses one Autofill provider at a time. Selecting RustMail can replace your password manager for Autofill.</string>
+    <string name="otp_advanced">Custom matches (optional)</string>
 </resources>

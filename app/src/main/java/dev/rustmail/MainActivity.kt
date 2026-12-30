@@ -802,12 +802,41 @@ class MainActivity : FragmentActivity() {
                 accounts.forEach { MailNotifications.cancelAccount(this@MainActivity, it.id) }
                 change++
             }
-            TextButton(onClick = {
-                val autofill = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
-                    android.net.Uri.parse("package:$packageName"))
-                if (autofill.resolveActivity(packageManager) != null) startActivity(autofill)
-                else startActivity(Intent(Settings.ACTION_SETTINGS))
-            }) { Text(stringResource(R.string.system_autofill)) }
+            if (accounts.isNotEmpty()) {
+                val manager = getSystemService(android.view.autofill.AutofillManager::class.java)
+                var active by remember { mutableStateOf(false) }
+                androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+                    active = manager?.hasEnabledAutofillServices() == true
+                    onPauseOrDispose { }
+                }
+                fun openProvider() {
+                    val request = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+                        android.net.Uri.parse("package:$packageName"))
+                    try { startActivity(request) }
+                    catch (_: android.content.ActivityNotFoundException) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(stringResource(R.string.otp_title), style = MaterialTheme.typography.titleLarge)
+                        Text(stringResource(R.string.otp_explain), style = MaterialTheme.typography.bodyMedium)
+                        if (active) {
+                            Text(stringResource(R.string.otp_active), color = MaterialTheme.colorScheme.primary)
+                        } else {
+                            Text(stringResource(R.string.otp_switch_note), style = MaterialTheme.typography.bodySmall)
+                            Button(onClick = ::openProvider) { Text(stringResource(R.string.system_autofill)) }
+                        }
+                        HorizontalDivider()
+                        for (item in accounts) {
+                            SwitchRow(item.email, remember(item, settingsState) { mail.enabled("otp", item.id) }) { on ->
+                                mail.toggle("otp", item.id, on)
+                                change++
+                                if (on && !active) openProvider()
+                            }
+                        }
+                        Text(stringResource(R.string.otp_chrome), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
             for (account in accounts) {
                 HorizontalDivider()
                 Text(account.email, style = MaterialTheme.typography.titleMedium)
@@ -818,11 +847,10 @@ class MainActivity : FragmentActivity() {
                     if (it) noticePermission() else MailNotifications.cancelAccount(context, account.id)
                     change++
                 }
-                SwitchRow(stringResource(R.string.auto_otp), remember(account, settingsState) { mail.enabled("otp", account.id) }) {
-                    mail.toggle("otp", account.id, it); change++
-                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = { ruleAccount = account }) { Text(stringResource(R.string.trusted_targets)) }
+                    if (mail.enabled("otp", account.id)) {
+                        TextButton(onClick = { ruleAccount = account }) { Text(stringResource(R.string.otp_advanced)) }
+                    }
                     TextButton(onClick = { labelAccount = account }) { Text(stringResource(R.string.new_label)) }
                     TextButton(onClick = { selectGoogle(LoginTarget.Account(account.email)) }) { Text(stringResource(R.string.reauthorize)) }
                     TextButton(onClick = { unlink = account }) { Text(stringResource(R.string.unlink)) }

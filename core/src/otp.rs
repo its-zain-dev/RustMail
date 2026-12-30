@@ -8,7 +8,7 @@ pub const TTL_MS: i64 = 5 * 60 * 1000;
 
 static CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)(?:verification code|security code|login code|sign[ -]?in code|one[ -]?time (?:pass(?:word|code)|code)|\botp\b|رمز\s+(?:التحقق|الأمان|الدخول|التأكيد)|كود\s+(?:التحقق|الأمان)|code de (?:vérification|sécurité|connexion)|código de (?:verificación|seguridad|acceso)|bestätigungscode|sicherheitscode|認証コード|验证码|驗證碼|認証番号|verificatiecode|código de (?:verificação|segurança)|인증\s*코드)"
+    r"(?i)(?:verification (?:code|pin)|security code|login code|sign[ -]?in code|(?:your |the )?(?:canva|openai|chatgpt|notion|discord|github|microsoft) (?:login |verification )?code|temporary code|passcode|one[ -]?time (?:pass(?:word|code)|code)|\botp\b|رمز\s+(?:التحقق|الأمان|الدخول|التأكيد|تسجيل الدخول|الدخول المؤقت)|كود\s+(?:التحقق|الأمان)|code de (?:vérification|sécurité|connexion)|código de (?:verificación|seguridad|acceso)|bestätigungscode|sicherheitscode|認証コード|验证码|驗證碼|認証番号|verificatiecode|código de (?:verificação|segurança)|인증\s*코드)"
 ).expect("OTP phrase regex")
 });
 static CODE: LazyLock<Regex> =
@@ -84,23 +84,32 @@ pub fn extract(
     if from.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(authenticated)) {
         return None;
     }
+    // Keep subject, snippet and body separate, but allow layout line breaks
+    // between an OTP label and the digits inside each MIME part.
+    let compact = |part: &str| part.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = normalize(&format!(
         "{}\n{}\n{}",
-        message.subject,
-        message.snippet,
-        message
-            .body
-            .as_deref()?
-            .chars()
-            .take(6000)
-            .collect::<String>()
+        compact(&message.subject),
+        compact(&message.snippet),
+        compact(
+            &message
+                .body
+                .as_deref()?
+                .chars()
+                .take(6000)
+                .collect::<String>()
+        )
     ));
     let mut matches = std::collections::BTreeSet::new();
     for phrase in CONTEXT.find_iter(&text) {
         let after: String = text[phrase.end()..].chars().take(65).collect();
         for code in CODE.find_iter(&after) {
             let prefix = &after[..code.start()];
-            if !prefix.contains("://") && !prefix.contains('@') && !prefix.contains('\n') {
+            if !prefix.contains("://")
+                && !prefix.contains('@')
+                && !prefix.contains('\n')
+                && !prefix.contains('/')
+            {
                 matches.insert(code.as_str().to_owned());
             }
         }
@@ -114,7 +123,14 @@ pub fn extract(
             .collect();
         if let Some(code) = CODE.find_iter(&before).last() {
             let suffix = &before[code.end()..];
-            if !suffix.contains('\n') && !suffix.contains('@') && suffix.len() < 25 {
+            if !suffix.contains('\n')
+                && !suffix.contains('@')
+                && suffix.chars().count() < 25
+                && !before[..code.start()]
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|v| v.contains("://"))
+            {
                 matches.insert(code.as_str().to_owned());
             }
         }
@@ -123,6 +139,66 @@ pub fn extract(
         matches.pop_first()
     } else {
         None
+    }
+}
+
+// Both automatic and explicit matches are local. Never send a website, app
+// package or custom sender rule in a Gmail search query.
+pub struct Destination {
+    pub sender: Option<String>,
+    pub domains: Vec<String>,
+}
+
+impl Destination {
+    pub fn accepts(&self, message: &Message) -> bool {
+        let Some(address) = message.verified_sender.as_deref() else {
+            return false;
+        };
+        if let Some(expected) = self.sender.as_deref() {
+            return !expected.is_empty() && expected.eq_ignore_ascii_case(address);
+        }
+        let Some((_, domain)) = address.rsplit_once('@') else {
+            return false;
+        };
+        self.domains
+            .iter()
+            .any(|d| !d.is_empty() && domain.eq_ignore_ascii_case(d))
+    }
+
+    // Prefer the newest delivery from one sender. Never let two simultaneous
+    // issuers, a date tie or an expired message decide a login.
+    pub fn latest<'a>(
+        &self,
+        messages: &'a [Message],
+        account: &str,
+        now: i64,
+    ) -> Option<(&'a Message, String)> {
+        let mut found: Option<(&Message, String)> = None;
+        let mut tied = false;
+        for message in messages.iter().filter(|m| self.accepts(m)) {
+            let Some(code) = extract(message, account, self.sender.as_deref(), now) else {
+                continue;
+            };
+            if let Some((previous, old_code)) = &found {
+                if previous.verified_sender != message.verified_sender {
+                    return None;
+                }
+                if previous.date > message.date {
+                    continue;
+                }
+                if previous.date == message.date {
+                    tied |= old_code != &code;
+                    continue;
+                }
+            }
+            tied = false;
+            found = Some((message, code));
+        }
+        if tied {
+            None
+        } else {
+            found
+        }
     }
 }
 
@@ -188,5 +264,78 @@ mod tests {
             &["other.example; dmarc=pass header.from=example.com"]
         )
         .is_none());
+    }
+
+    #[test]
+    fn handles_line_breaks_and_brand_codes_without_url_numbers() {
+        let mut m = message();
+        m.subject.clear();
+        for text in [
+            "Verification code:\r\n\r\n 485920",
+            "485920 is your Canva code",
+            "رمز تسجيل الدخول\n٤٨٥٩٢٠",
+            "Your one-time password is 485920",
+        ] {
+            m.body = Some(text.into());
+            assert_eq!(
+                extract(&m, "me@example.org", None, 501_000).as_deref(),
+                Some("485920")
+            );
+        }
+        m.body = Some("Verification code https://example.org/485920".into());
+        assert!(extract(&m, "me@example.org", None, 501_000).is_none());
+    }
+
+    #[test]
+    fn exact_origin_and_optional_pin_never_fall_back() {
+        let site = Destination {
+            sender: None,
+            domains: vec!["example.com".into()],
+        };
+        let mut m = message();
+        assert!(site.accepts(&m));
+        for from in [
+            "code@notexample.com",
+            "code@example.com.attacker.net",
+            "code@other.example.com",
+        ] {
+            m.verified_sender = Some(from.into());
+            assert!(!site.accepts(&m));
+        }
+        m.verified_sender = None;
+        assert!(!site.accepts(&m));
+        let pin = Destination {
+            sender: Some("other@example.com".into()),
+            ..site
+        };
+        assert!(!pin.accepts(&message()));
+    }
+
+    #[test]
+    fn recent_delivery_wins_only_with_unambiguous_sender_and_recipient() {
+        let dest = Destination {
+            sender: None,
+            domains: vec!["example.com".into()],
+        };
+        let m = message();
+        let mut newer = m.clone();
+        newer.date += 100;
+        newer.subject = "Login code: 275319".into();
+        let lookup =
+            |msgs: &[Message]| dest.latest(msgs, "me@example.org", 501_000).map(|(_, c)| c);
+        assert_eq!(
+            lookup(&[newer.clone(), m.clone()]).as_deref(),
+            Some("275319")
+        );
+        newer.date = m.date;
+        assert!(lookup(&[newer.clone(), m.clone()]).is_none());
+        newer.date += 100;
+        newer.verified_sender = Some("different@example.com".into());
+        assert!(lookup(&[m.clone(), newer.clone()]).is_none());
+        newer.to = "someone@example.org".into();
+        assert!(lookup(&[newer]).is_none());
+        let mut spam = m;
+        spam.labels.push("SPAM".into());
+        assert!(lookup(&[spam]).is_none());
     }
 }

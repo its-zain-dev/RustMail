@@ -14,7 +14,12 @@ import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
-import android.view.autofill.AutofillValue
+import android.view.autofill.AutofillId
+import android.content.pm.verify.domain.DomainVerificationManager
+import android.content.pm.verify.domain.DomainVerificationUserState
+import android.os.SystemClock
+import android.net.Uri
+import java.util.UUID
 import android.widget.RemoteViews
 import androidx.autofill.inline.UiVersions
 import androidx.autofill.inline.v1.InlineSuggestionUi
@@ -55,20 +60,102 @@ internal fun exactDomain(value: String): String? = runCatching {
     domain.takeIf { it.length <= 253 && it.split('.').size >= 2 && !it.substringAfterLast('.').all(Char::isDigit) }
 }.getOrNull()
 
-internal fun matchingRule(rules: List<OtpRule>, pkg: String, cert: String, domain: String?, scheme: String?): OtpRule? {
-    if (domain != null && (pkg != CHROME || cert != CHROME_CERT || scheme != "https")) return null
-    if (domain == null && pkg == CHROME) return null
-    return rules.singleOrNull { rule ->
-        rule.packageName == pkg && rule.signature == cert && rule.domain == domain.orEmpty()
+private fun verifiedLinks(context: Context, pkg: String): Set<String> {
+    if (Build.VERSION.SDK_INT < 31) return emptySet()
+    return runCatching {
+        val state = context.getSystemService(DomainVerificationManager::class.java)
+            ?.getDomainVerificationUserState(pkg) ?: return emptySet()
+        if (!state.isLinkHandlingAllowed) return emptySet()
+        state.hostToStateMap.filterValues {
+            // User-selected associations alone are not proof of site ownership.
+            it == DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+        }.keys.mapNotNull(::exactDomain).toSet()
+    }.getOrDefault(emptySet())
+}
+
+internal fun Context.resolveOtp(pkg: String, domain: String?, scheme: String?): OtpDestination? {
+    val cert = signature(this, pkg) ?: return null
+    val links = if (pkg == CHROME) emptySet() else verifiedLinks(this, pkg)
+    return destination(mail.rules(), pkg, cert, domain, scheme, links)
+}
+
+internal data class FillTarget(val ids: List<AutofillId>, val destination: OtpDestination,
+                               val maxLength: Int)
+
+private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
+    val host: String? = view.webDomain ?: parent?.host
+    val scheme: String? = if (Build.VERSION.SDK_INT >= 28 && view.webDomain != null) view.webScheme else parent?.scheme
+    val isText: Boolean get() = view.autofillType == android.view.View.AUTOFILL_TYPE_TEXT &&
+        view.visibility == android.view.View.VISIBLE && view.isEnabled
+
+    fun input(): OtpInput {
+        val html = view.htmlInfo?.attributes.orEmpty().associate { it.first.lowercase(Locale.ROOT) to it.second }
+        val hints = view.autofillHints.orEmpty().toList() + listOfNotNull(html["autocomplete"])
+        val labels = listOfNotNull(view.idEntry, view.hint, html["name"], html["id"], html["aria-label"], html["placeholder"])
+        val limit = html["maxlength"]?.toIntOrNull() ?: if (Build.VERSION.SDK_INT >= 28) view.maxTextLength else -1
+        return OtpInput(hints, labels, limit)
+    }
+
+    fun group(): List<AutofillId>? {
+        val container = parent ?: return null
+        if (container.view.childCount !in 4..8) return null
+        val cells = (0 until container.view.childCount).map { Node(container.view.getChildAt(it), container) }
+        if (cells.any { !it.isText || it.host != host || it.scheme != scheme ||
+                (it.view.htmlInfo == null) != (view.htmlInfo == null) }) return null
+        if (!isDigitGroup(cells.map { it.input() })) return null
+        return cells.map { it.view.autofillId ?: return null }.takeIf { it.distinct().size == cells.size }
     }
 }
 
-class OtpService : AutofillService() {
-    private data class Target(val node: AssistStructure.ViewNode, val domain: String?, val scheme: String?)
+internal fun Context.otpTarget(structure: AssistStructure): FillTarget? {
+    val pkg = structure.activityComponent?.packageName ?: return null
+    val stack = ArrayDeque<Node>()
+    for (i in 0 until structure.windowNodeCount) stack.add(Node(structure.getWindowNodeAt(i).rootViewNode, null))
+    var scanned = 0
+    var result: FillTarget? = null
+    while (stack.isNotEmpty()) {
+        if (++scanned > 4000) return null
+        val node = stack.removeLast()
+        val view = node.view
+        if (view.isFocused && node.isText) {
+            if (result != null || (pkg != CHROME && view.htmlInfo != null)) return null
+            val input = node.input()
+            val ids = if (input.position != null || input.maxLength == 1) node.group() ?: return null
+                else if (input.isCode) listOf(view.autofillId ?: return null) else return null
+            val normalized = node.host?.let { exactDomain(it) ?: return null }
+            val destination = resolveOtp(pkg, normalized, node.scheme) ?: return null
+            result = FillTarget(ids, destination, if (ids.size == 1) input.maxLength else ids.size)
+        }
+        if (view.childCount + scanned + stack.size > 4000) return null
+        for (i in 0 until view.childCount) stack.add(Node(view.getChildAt(i), node))
+    }
+    return result
+}
 
+// Bind the system's authentication callback to exactly one recent field and
+// package. No code, email or message is included in the PendingIntent.
+internal object FillTickets {
+    private val tickets = linkedMapOf<String, Pair<Long, FillTarget>>()
+    @Synchronized fun issue(target: FillTarget): String {
+        val nonce = UUID.randomUUID().toString()
+        if (tickets.size >= 12) tickets.remove(tickets.keys.first())
+        tickets[nonce] = SystemClock.elapsedRealtime() to target
+        return nonce
+    }
+    @Synchronized fun take(nonce: String): FillTarget? {
+        val (whenIssued, target) = tickets.remove(nonce) ?: return null
+        return target.takeIf { SystemClock.elapsedRealtime() - whenIssued in 0L..120_000L }
+    }
+}
+
+internal fun Context.otpPresentation() = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+    setTextViewText(android.R.id.text1, getString(R.string.fetch_code))
+}
+
+class OtpService : AutofillService() {
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
-        val job: Job = CoroutineScope(Dispatchers.Main).launch {
-            val response = runCatching { fill(request) }.getOrNull()
+        val job: Job = CoroutineScope(Dispatchers.IO).launch {
+            val response = runCatching { offer(request) }.getOrNull()
             if (!cancellationSignal.isCanceled) callback.onSuccess(response)
         }
         cancellationSignal.setOnCancelListener { job.cancel() }
@@ -76,70 +163,37 @@ class OtpService : AutofillService() {
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) { callback.onSuccess() }
 
-    private suspend fun fill(request: FillRequest): FillResponse? {
-        val mail = mail
-        if (mail.prefs.getBoolean("app_lock", false) ||
-            getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return null
-        val structure = request.fillContexts.lastOrNull()?.structure ?: return null
-        val pkg = structure.activityComponent?.packageName ?: return null
-        val cert = signature(this, pkg) ?: return null
-        val focused = (0 until structure.windowNodeCount).flatMap {
-            findFocused(structure.getWindowNodeAt(it).rootViewNode)
-        }.singleOrNull() ?: return null
-        val rawDomain = focused.domain
-        val domain = rawDomain?.let { exactDomain(it) ?: return null }
-        val rule = matchingRule(mail.rules(), pkg, cert, domain, focused.scheme) ?: return null
-        if (!mail.enabled("otp", rule.account)) return null
-        val code = mail.call("otp", "account" to rule.account, "sender" to rule.sender).textOrNull() ?: return null
-        val viewId = focused.node.autofillId ?: return null
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-            setTextViewText(android.R.id.text1, getString(R.string.fill_code))
-        }
-        val value = AutofillValue.forText(code)
-        @Suppress("DEPRECATION")
-        val dataset = Dataset.Builder(presentation)
-        if (Build.VERSION.SDK_INT >= 30) {
+    @Suppress("DEPRECATION")
+    private suspend fun offer(request: FillRequest): FillResponse? {
+        if (getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return null
+        val target = otpTarget(request.fillContexts.lastOrNull()?.structure ?: return null) ?: return null
+        if (mail.accounts().none { mail.enabled("otp", it.id) && target.destination.allows(it.id) }) return null
+        return otpOffer(target, request)
+    }
+}
+
+@Suppress("DEPRECATION")
+internal fun Context.otpOffer(target: FillTarget, request: FillRequest?): FillResponse {
+    val action = Intent(this, OtpFillActivity::class.java).setAction("dev.rustmail.FILL")
+        .setData(Uri.Builder().scheme("rustmail").authority("fill").appendPath(FillTickets.issue(target)).build())
+    // Android attaches EXTRA_ASSIST_STRUCTURE to the explicit, one-shot intent.
+    val pending = PendingIntent.getActivity(this, 0, action, PendingIntent.FLAG_ONE_SHOT or
+        (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0))
+    val presentation = otpPresentation()
+    val dataset = Dataset.Builder(presentation).setAuthentication(pending.intentSender)
+    for (id in target.ids) dataset.setValue(id, null, presentation)
+    if (Build.VERSION.SDK_INT >= 30 && request != null) {
+        // Dropdown fallback stays intact if the keyboard has no compatible inline style.
+        runCatching {
             val spec = request.inlineSuggestionsRequest?.inlinePresentationSpecs?.firstOrNull {
                 UiVersions.getVersions(it.style).contains(UiVersions.INLINE_UI_VERSION_1)
-            }
-            if (spec != null) {
-                val attribution = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE)
-                val inline = InlineSuggestionUi.newContentBuilder(attribution)
-                    .setTitle(getString(R.string.fill_code)).build()
-                @Suppress("DEPRECATION")
-                dataset.setValue(viewId, value, presentation, android.service.autofill.InlinePresentation(inline.slice, spec, false))
-                return FillResponse.Builder().addDataset(dataset.build()).build()
-            }
+            } ?: return@runCatching
+            val attribution = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE)
+            val inline = InlineSuggestionUi.newContentBuilder(attribution)
+                .setTitle(getString(R.string.fetch_code)).build()
+            dataset.setInlinePresentation(android.service.autofill.InlinePresentation(inline.slice, spec, false))
         }
-        @Suppress("DEPRECATION")
-        dataset.setValue(viewId, value)
-        return FillResponse.Builder().addDataset(dataset.build()).build()
     }
-
-    private fun findFocused(root: AssistStructure.ViewNode): List<Target> {
-        val found = mutableListOf<Target>()
-        val stack = ArrayDeque<Target>()
-        stack.add(Target(root, null, null))
-        var scanned = 0
-        while (stack.isNotEmpty() && scanned++ < 4000) {
-            val (node, parentDomain, parentScheme) = stack.removeLast()
-            val ownDomain = node.webDomain
-            val domain = ownDomain ?: parentDomain
-            val scheme = if (Build.VERSION.SDK_INT >= 28) {
-                if (ownDomain != null) node.webScheme else parentScheme
-            } else null
-            val hints = node.autofillHints.orEmpty().any {
-                it.equals("smsOTPCode", true) || it.equals("emailOTPCode", true) || it.equals("one-time-code", true)
-            }
-            val html = node.htmlInfo?.attributes.orEmpty().any {
-                it.first.equals("autocomplete", true) && it.second.split(' ').lastOrNull() == "one-time-code"
-            }
-            if (node.isFocused && node.autofillType == android.view.View.AUTOFILL_TYPE_TEXT && (hints || html)) {
-                found.add(Target(node, domain, scheme))
-            }
-            for (index in 0 until node.childCount) stack.add(Target(node.getChildAt(index), domain, scheme))
-        }
-        return if (stack.isEmpty()) found else emptyList()
-    }
+    return FillResponse.Builder().addDataset(dataset.build()).build()
 }

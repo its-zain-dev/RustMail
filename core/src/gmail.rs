@@ -132,6 +132,53 @@ impl Gmail {
         Ok((messages, deleted))
     }
 
+    // A user-tapped Autofill request is read-only and independent of the
+    // mailbox sync cursor, pending sends, watches and notification state.
+    pub async fn fresh_code(
+        &self,
+        email: &str,
+        destination: &crate::otp::Destination,
+    ) -> Result<Value> {
+        let since = format!("after:{}", (crate::now() - crate::otp::TTL_MS) / 1000);
+        let list = self
+            .get(
+                "messages",
+                &[("labelIds", "INBOX"), ("maxResults", "8"), ("q", &since)],
+            )
+            .await?;
+        let ids = array(&list["messages"])
+            .iter()
+            .map(|item| required(&item["id"]).map(str::to_owned))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let (metadata, _) = self.fetch(ids, false).await?;
+        let mut candidates: Vec<_> = metadata
+            .into_iter()
+            .filter(|m| destination.accepts(m))
+            .collect();
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.date));
+        // Don't guess on a flood or fetch an unbounded set of message bodies.
+        if candidates.len() > 4 {
+            return Ok(Value::Null);
+        }
+        let mut tasks = JoinSet::new();
+        for candidate in candidates {
+            let client = self.clone();
+            tasks.spawn(async move { client.message(&candidate.id, true).await });
+        }
+        let mut messages = Vec::new();
+        while let Some(task) = tasks.join_next().await {
+            match task.map_err(|_| Error::Network)? {
+                Ok(message) => messages.push(message),
+                Err(Error::Http(404)) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(match destination.latest(&messages, email, crate::now()) {
+            Some((message, code)) => json!({"id":message.id,"date":message.date,"code":code}),
+            None => Value::Null,
+        })
+    }
+
     pub async fn search(&self, query: &str, page: &str) -> Result<(Vec<Message>, String)> {
         let result = self
             .get(
