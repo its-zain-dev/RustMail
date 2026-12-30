@@ -60,7 +60,8 @@ internal fun Any?.objectOrNull() = this as? JSONObject
 internal fun Any?.textOrNull() = this as? String
 internal fun JSONObject.array(key: String) = optJSONArray(key) ?: JSONArray()
 
-class RustMailApp : Application() {
+open class RustMailApp : Application() {
+    internal open val otpInbox: OtpInbox by lazy { GmailOtpInbox(data) }
     internal val data by lazy { MailData(this) }
     override fun onCreate() {
         super.onCreate()
@@ -324,6 +325,12 @@ internal object MailSync {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork("mail-periodic",
             ExistingPeriodicWorkPolicy.UPDATE, PeriodicWorkRequestBuilder<MailWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(network).build())
+    }
+
+    fun inboxChange(context: Context, account: String) {
+        val work = OneTimeWorkRequestBuilder<MailWorker>().setConstraints(network)
+            .setInputData(workDataOf("account" to account, "receiveOnly" to true)).build()
+        WorkManager.getInstance(context).enqueueUniqueWork("mail-arrival/$account", ExistingWorkPolicy.KEEP, work)
     }
 
     fun enqueue(context: Context, account: String? = null, history: String? = null, urgent: Boolean = false,

@@ -104,7 +104,7 @@
     <string name="otp_missing">No unique, unused code matched this destination in the last five minutes. If the email is still on its way, try again.</string>
     <string name="otp_title">Auto OTP</string>
     <string name="otp_active">RustMail is your Android Autofill service</string>
-    <string name="otp_explain">Enable an account below. In a compatible field, tap Get code. RustMail checks Gmail directly and verifies the sender and destination.</string>
+    <string name="otp_explain">Enable an account once. Focus a supported code field to start a short check. Tap Auto OTP to fill without opening your inbox.</string>
     <string name="otp_chrome">Chrome → Settings → Autofill services → Autofill using another service. Restart Chrome to apply the change.</string>
     <string name="otp_switch_note">Android uses one Autofill provider at a time. Selecting RustMail can replace your password manager for Autofill.</string>
     <string name="otp_advanced">Custom matches (optional)</string>
@@ -131,4 +131,6 @@
     <string name="watch_waiting">Watch registered. Waiting for the first push signal.</string>
     <string name="watch_off">Instant alerts are not active for this account.</string>
     <string name="watch_received">Last push signal · %1$s</string>
+    <string name="auto_suggestion">Auto OTP</string>
+    <string name="auto_ready">%1$s · Auto OTP</string>
 </resources>

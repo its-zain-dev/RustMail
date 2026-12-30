@@ -77,6 +77,7 @@ internal const val OTP_TTL = 300_000L
 // a delivery within this process, even if the same field opens again.
 internal class Redemptions {
     private val used = mutableMapOf<Pair<String, String>, Long>()
+    @Synchronized fun used(account: String, id: String) = id.isEmpty() || (account to id) in used
     @Synchronized
     fun claim(account: String, id: String, date: Long, now: Long): Boolean {
         if (id.isEmpty() || date !in (now - OTP_TTL)..(now + 15_000L)) return false

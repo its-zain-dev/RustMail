@@ -12,8 +12,8 @@ android {
         applicationId = "dev.rustmail"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.2.1"
+        versionCode = 6
+        versionName = "0.2.2"
         val keys = listOf("RELAY_URL", "WATCH_TOPIC", "GOOGLE_WEB_CLIENT_ID",
             "FIREBASE_APP_ID", "FIREBASE_API_KEY", "FIREBASE_PROJECT_ID", "FIREBASE_SENDER_ID")
         for (key in keys) {
@@ -22,7 +22,7 @@ android {
             buildConfigField("String", key, "\"$value\"")
         }
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "dev.rustmail.MailTestRunner"
     }
     val uploadKeystore = providers.environmentVariable("ANDROID_KEYSTORE").orNull
     if (uploadKeystore != null) {

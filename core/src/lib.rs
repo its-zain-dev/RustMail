@@ -259,8 +259,8 @@ async fn execute(store: &mut Store, request: Value) -> Result<Value> {
                 .await?
         }
         "stop" => token()?.request(Method::POST, "stop", &[], None).await?,
-        "freshCode" | "manualCopyChoices" => {
-            let destination = if operation == "freshCode" {
+        "otpWindow" | "freshCode" | "manualCopyChoices" => {
+            let destination = if operation != "manualCopyChoices" {
                 let domains: Vec<String> = serde_json::from_value(request["domains"].clone())?;
                 let sender = request["sender"].as_str().map(str::to_owned);
                 if domains.len() > 64 || (domains.is_empty() && sender.is_none()) {
@@ -271,7 +271,16 @@ async fn execute(store: &mut Store, request: Value) -> Result<Value> {
                 None
             };
             let gmail = token()?;
-            tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                if operation == "otpWindow" {
+                    return gmail
+                        .otp_window(
+                            &email,
+                            destination.as_ref().ok_or(Error::Input)?,
+                            val(&request["cursor"]),
+                        )
+                        .await;
+                }
                 let profile = gmail.get("profile", &[]).await?;
                 if !required(&profile["emailAddress"])?.eq_ignore_ascii_case(&email) {
                     return Err(Error::Auth);

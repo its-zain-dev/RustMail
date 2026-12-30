@@ -27,6 +27,62 @@ const HEADERS: [&str; 7] = [
     "Authentication-Results",
 ];
 
+#[derive(Default)]
+struct OtpDelta {
+    cursor: String,
+    added: BTreeSet<String>,
+    removed: BTreeSet<String>,
+}
+
+impl OtpDelta {
+    fn parse(page: &Value) -> Result<Self> {
+        let mut delta = Self {
+            cursor: required(&page["historyId"])?.to_owned(),
+            ..Self::default()
+        };
+        for event in array(&page["history"]) {
+            for kind in [
+                "messagesAdded",
+                "labelsAdded",
+                "labelsRemoved",
+                "messagesDeleted",
+            ] {
+                for change in array(&event[kind]) {
+                    let message = &change["message"];
+                    let id = required(&message["id"])?;
+                    let labels = array(&change["labelIds"]);
+                    let inbox = labels.iter().any(|l| l == "INBOX");
+                    let skip = |v: &Value| matches!(val(v), "SPAM" | "TRASH" | "SENT" | "DRAFT");
+                    let added = match kind {
+                        "messagesAdded" => {
+                            let labels = array(&message["labelIds"]);
+                            if !labels.is_empty()
+                                && (!labels.iter().any(|l| l == "INBOX") || labels.iter().any(skip))
+                            {
+                                continue;
+                            }
+                            true
+                        }
+                        "labelsAdded" if labels.iter().any(skip) => false,
+                        "labelsAdded" if inbox => true,
+                        "labelsRemoved" if inbox => false,
+                        "messagesDeleted" => false,
+                        _ => continue,
+                    };
+                    if added {
+                        delta.removed.remove(id);
+                        delta.added.insert(id.into());
+                    } else {
+                        delta.added.remove(id);
+                        delta.removed.insert(id.into());
+                    }
+                }
+            }
+        }
+        Ok(delta)
+    }
+}
+
 #[derive(Clone)]
 pub struct Gmail {
     web: Client,
@@ -137,24 +193,96 @@ impl Gmail {
         Ok((messages, deleted))
     }
 
-    // A user-tapped Autofill request is read-only and independent of the
-    // mailbox sync cursor, pending sends, watches and notification state.
+    // The Autofill cursor is private to one short-lived request. The normal
+    // mailbox worker still receives all events, including label-only changes.
+    pub async fn otp_window(
+        &self,
+        email: &str,
+        destination: &crate::otp::Destination,
+        cursor: &str,
+    ) -> Result<Value> {
+        let mut reset = cursor.is_empty();
+        let mut delta = OtpDelta::default();
+        if !reset {
+            if cursor.len() > 24 || !cursor.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(Error::Input);
+            }
+            let page = self.get("history", &[
+                ("startHistoryId",cursor), ("maxResults","100"),
+                ("fields","nextPageToken,historyId,history(messagesAdded(message(id,labelIds)),messagesDeleted(message(id)),labelsAdded(message(id),labelIds),labelsRemoved(message(id),labelIds))"),
+            ]).await;
+            match page {
+                Ok(value) if val(&value["nextPageToken"]).is_empty() => {
+                    delta = OtpDelta::parse(&value)?;
+                    reset = delta.added.len() > 12;
+                }
+                Ok(_) | Err(Error::Http(404)) => reset = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if reset {
+            // Take the cursor before listing so arrivals during bootstrap are replayed.
+            let profile = self.get("profile", &[]).await?;
+            if !required(&profile["emailAddress"])?.eq_ignore_ascii_case(email) {
+                return Err(Error::Auth);
+            }
+            delta = OtpDelta {
+                cursor: required(&profile["historyId"])?.to_owned(),
+                added: self.recent_ids(90_000).await?,
+                ..Default::default()
+            };
+        }
+        let changed = !delta.added.is_empty();
+        let candidate = if changed {
+            self.lookup_ids(email, Some(destination), delta.added)
+                .await?
+        } else {
+            Value::Null
+        };
+        Ok(
+            json!({"cursor":delta.cursor, "reset":reset, "removed":delta.removed,
+                  "changed":changed, "candidate":candidate}),
+        )
+    }
+
+    async fn recent_ids(&self, lookback: i64) -> Result<BTreeSet<String>> {
+        let since = format!("after:{}", (crate::now() - lookback) / 1000);
+        let list = self
+            .get(
+                "messages",
+                &[
+                    ("labelIds", "INBOX"),
+                    ("maxResults", "8"),
+                    ("q", &since),
+                    ("fields", "messages(id)"),
+                ],
+            )
+            .await?;
+        array(&list["messages"])
+            .iter()
+            .map(|item| required(&item["id"]).map(str::to_owned))
+            .collect()
+    }
+
     pub async fn fresh_code(
         &self,
         email: &str,
         destination: Option<&crate::otp::Destination>,
     ) -> Result<Value> {
-        let since = format!("after:{}", (crate::now() - crate::otp::TTL_MS) / 1000);
-        let list = self
-            .get(
-                "messages",
-                &[("labelIds", "INBOX"), ("maxResults", "8"), ("q", &since)],
-            )
-            .await?;
-        let ids = array(&list["messages"])
-            .iter()
-            .map(|item| required(&item["id"]).map(str::to_owned))
-            .collect::<Result<BTreeSet<_>>>()?;
+        self.lookup_ids(
+            email,
+            destination,
+            self.recent_ids(crate::otp::TTL_MS).await?,
+        )
+        .await
+    }
+
+    async fn lookup_ids(
+        &self,
+        email: &str,
+        destination: Option<&crate::otp::Destination>,
+        ids: BTreeSet<String>,
+    ) -> Result<Value> {
         let (metadata, _) = self.fetch(ids, false).await?;
         let mut candidates: Vec<_> = metadata
             .into_iter()
@@ -697,6 +825,31 @@ pub fn mime(draft: &Draft, email: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn otp_delta_only_fetches_new_inbox_ids_and_tracks_removals() {
+        let data = json!({"historyId":"115","history":[
+          {"messagesAdded":[{"message":{"id":"a","labelIds":["INBOX"]}},
+               {"message":{"id":"sent","labelIds":["SENT"]}},{"message":{"id":"b"}}]},
+          {"labelsAdded":[{"message":{"id":"a"},"labelIds":["INBOX"]},
+                {"message":{"id":"old"},"labelIds":["STARRED"]}]},
+          {"labelsRemoved":[{"message":{"id":"b"},"labelIds":["INBOX"]}]},
+          {"messagesDeleted":[{"message":{"id":"gone"}}]}
+        ]});
+        let batch = OtpDelta::parse(&data).unwrap();
+        assert_eq!(batch.cursor, "115");
+        assert_eq!(batch.added, BTreeSet::from(["a".to_string()]));
+        assert_eq!(
+            batch.removed,
+            BTreeSet::from(["gone".to_string(), "b".to_string()])
+        );
+        let idle = OtpDelta::parse(&json!({"historyId":"116"})).unwrap();
+        assert!(idle.added.is_empty() && idle.removed.is_empty());
+        assert!(
+            OtpDelta::parse(&json!({"historyId":"117","history":[{"messagesAdded":[{}]}]}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn html_renders_without_remote_resources_or_script() {

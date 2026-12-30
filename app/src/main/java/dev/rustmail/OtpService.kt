@@ -26,6 +26,8 @@ import androidx.autofill.inline.v1.InlineSuggestionUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.IDN
@@ -84,7 +86,10 @@ internal fun Context.resolveOtp(pkg: String, domain: String?, scheme: String?): 
 }
 
 internal data class FillTarget(val ids: List<AutofillId>, val destination: OtpDestination,
-                               val maxLength: Int)
+                               val maxLength: Int, val recipient: String? = null) {
+    fun allows(account: MailAccount) = destination.allows(account.id) &&
+        (recipient == null || recipient.equals(account.email, true))
+}
 
 private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
     val host: String? = view.webDomain ?: parent?.host
@@ -97,7 +102,7 @@ private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
         val hints = view.autofillHints.orEmpty().toList() + listOfNotNull(html["autocomplete"])
         val labels = listOfNotNull(view.idEntry, view.hint, html["name"], html["id"], html["aria-label"],
             html["placeholder"], html["label"], html["type"], html["aria-description"])
-        val numeric = html["inputmode"].equals("numeric", true) || html["type"].equals("number", true) ||
+        val numeric = html["inputmode"].equals("numeric", true) || html["type"].equals("number", true) || html["type"].equals("tel", true) ||
             (view.inputType and android.text.InputType.TYPE_MASK_CLASS) == android.text.InputType.TYPE_CLASS_NUMBER
         val limit = html["maxlength"]?.toIntOrNull() ?: if (Build.VERSION.SDK_INT >= 28) view.maxTextLength else -1
         val password = view.inputType and android.text.InputType.TYPE_MASK_CLASS == android.text.InputType.TYPE_CLASS_NUMBER &&
@@ -105,10 +110,30 @@ private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
         return OtpInput(hints, if (password) labels + "password" else labels, limit, numeric)
     }
 
+    // Use only explicitly typed email/username inputs from the same origin.
+    // Never search arbitrary page text or password fields for account names.
+    fun recipient(): String? {
+        if (!isText) return null
+        val hints = input().hints.flatMap { it.lowercase(Locale.ROOT).split(' ') }
+        if (hints.any { it.contains("password") || it.startsWith("cc-") } ||
+            hints.none { it in setOf("email", "emailaddress", "username") }) return null
+        val value = view.autofillValue?.takeIf { it.isText }?.textValue?.toString()?.trim() ?: return null
+        return value.takeIf { it.length <= 254 && android.util.Patterns.EMAIL_ADDRESS.matcher(it).matches() }
+    }
+
     fun group(): List<AutofillId>? {
-        val container = parent ?: return null
-        if (container.view.childCount !in 4..8) return null
-        val cells = (0 until container.view.childCount).map { Node(container.view.getChildAt(it), container) }
+        val container = parent?.let { if (it.view.childCount == 1) it.parent else it } ?: return null
+        if (container.view.childCount !in 4..16) return null
+        val cells = (0 until container.view.childCount).mapNotNull { index ->
+            val child = Node(container.view.getChildAt(index), container)
+            when {
+                child.isText -> child
+                child.view.childCount == 1 -> Node(child.view.getChildAt(0), child).takeIf { it.isText } ?: return null
+                child.view.childCount == 0 && child.view.autofillType == android.view.View.AUTOFILL_TYPE_NONE -> null
+                else -> return null
+            }
+        }
+        if (cells.none { it.view.autofillId == view.autofillId }) return null
         if (cells.any { !it.isText || it.host != host || it.scheme != scheme ||
                 (it.view.htmlInfo == null) != (view.htmlInfo == null) }) return null
         if (!isDigitGroup(cells.map { it.input() })) return null
@@ -128,10 +153,17 @@ internal fun Context.otpTarget(structure: AssistStructure, report: (Int) -> Unit
     for (i in 0 until structure.windowNodeCount) stack.add(Node(structure.getWindowNodeAt(i).rootViewNode, null))
     var scanned = 0
     var result: FillTarget? = null
+    val recipients = mutableMapOf<String?, MutableSet<String>>()
     while (stack.isNotEmpty()) {
         if (++scanned > 4000) return null
         val node = stack.removeLast()
         val view = node.view
+        if (!view.isFocused && node.isText && (pkg == CHROME || view.htmlInfo == null)) {
+            val host = node.host?.let(::exactDomain)
+            if (pkg != CHROME || (node.scheme == "https" && host != null)) {
+                node.recipient()?.let { recipients.getOrPut(host) { mutableSetOf() }.add(it.lowercase(Locale.ROOT)) }
+            }
+        }
         if (view.isFocused && node.isText) {
             if (result != null || (pkg != CHROME && view.htmlInfo != null)) return null
             report(R.string.otp_bad_origin)
@@ -146,7 +178,10 @@ internal fun Context.otpTarget(structure: AssistStructure, report: (Int) -> Unit
         if (view.childCount + scanned + stack.size > 4000) return null
         for (i in 0 until view.childCount) stack.add(Node(view.getChildAt(i), node))
     }
-    return result
+    val target = result ?: return null
+    val emails = recipients[target.destination.domain].orEmpty()
+    if (emails.size > 1) return null
+    return target.copy(recipient = emails.singleOrNull())
 }
 
 // Bind the system's authentication callback to exactly one recent field and
@@ -155,67 +190,115 @@ internal object FillTickets {
     private val tickets = linkedMapOf<String, Pair<Long, FillTarget>>()
     @Synchronized fun issue(target: FillTarget): String {
         val nonce = UUID.randomUUID().toString()
-        if (tickets.size >= 12) tickets.remove(tickets.keys.first())
+        tickets.clear()
         tickets[nonce] = SystemClock.elapsedRealtime() to target
         return nonce
     }
     @Synchronized fun take(nonce: String): FillTarget? {
         val (whenIssued, target) = tickets.remove(nonce) ?: return null
-        return target.takeIf { SystemClock.elapsedRealtime() - whenIssued in 0L..120_000L }
+        return target.takeIf { SystemClock.elapsedRealtime() - whenIssued in 0L..90_000L }
     }
 }
 
-internal fun Context.otpPresentation() = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-    setTextViewText(android.R.id.text1, getString(R.string.fetch_code))
-}
+internal fun Context.otpPresentation(title: String = getString(R.string.auto_suggestion)) =
+    RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+        setTextViewText(android.R.id.text1, title)
+    }
 
 class OtpService : AutofillService() {
+    private var last: Job? = null
+
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
-        val job: Job = CoroutineScope(Dispatchers.IO).launch {
+        last?.cancel()
+        OtpWaiting.cancel()
+        val key = AtomicReference<String?>()
+        val job = CoroutineScope(Dispatchers.IO).launch {
             OtpStatus.report(R.string.otp_bad_field)
-            val response = runCatching { offer(request) }.onFailure {
+            var delivered = false
+            try {
+                val structure = request.fillContexts.lastOrNull()?.structure ?: return@launch
+                val target = otpTarget(structure, OtpStatus::report) ?: return@launch
+                if (getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return@launch
+                OtpStatus.report(R.string.otp_no_account)
+                val eligible = otpInbox.accounts().filter { mail.enabled("otp", it.id) && target.allows(it) }
+                if (eligible.isEmpty()) return@launch
+                val account = eligible.singleOrNull()?.takeUnless { mail.prefs.getBoolean("app_lock", false) }
+                val delayed = if (account != null && Build.VERSION.SDK_INT >= 33)
+                    request.delayedFillIntentSender else null
+                ensureActive()
+                val nonce = FillTickets.issue(target)
+                key.set(nonce)
+                val app = applicationContext
+                val offer = OtpOffer(app, target, request, nonce)
+                val initial = offer.build(null, delayed != null)
+                if (cancellationSignal.isCanceled) return@launch
+                delivered = true
+                callback.onSuccess(initial)
+                OtpStatus.report(R.string.otp_sent)
+                ensureActive()
+                if (account != null && !cancellationSignal.isCanceled) {
+                    OtpWaiting.start(app, nonce, target, account) { digits ->
+                        if (Build.VERSION.SDK_INT >= 33 && delayed != null && !cancellationSignal.isCanceled) {
+                            val intent = Intent().putExtra(EXTRA_FILL_RESPONSE, offer.build(digits, false))
+                            delayed.sendIntent(app, 0, intent, null, null)
+                        }
+                    }
+                    if (cancellationSignal.isCanceled) OtpWaiting.cancel(nonce)
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Superseded by a newer Android request.
+            } catch (_: Exception) {
                 OtpStatus.report(R.string.otp_provider_error)
-            }.getOrNull()
-            if (!cancellationSignal.isCanceled) callback.onSuccess(response)
+            } finally {
+                if (!delivered && !cancellationSignal.isCanceled) callback.onSuccess(null)
+            }
         }
-        cancellationSignal.setOnCancelListener { job.cancel() }
+        last = job
+        cancellationSignal.setOnCancelListener {
+            job.cancel()
+            key.get()?.let(OtpWaiting::cancel)
+        }
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) { callback.onSuccess() }
-
-    @Suppress("DEPRECATION")
-    private suspend fun offer(request: FillRequest): FillResponse? {
-        if (getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return null
-        val target = otpTarget(request.fillContexts.lastOrNull()?.structure ?: return null, OtpStatus::report)
-            ?: return null
-        OtpStatus.report(R.string.otp_no_account)
-        if (mail.accounts().none { mail.enabled("otp", it.id) && target.destination.allows(it.id) }) return null
-        return otpOffer(target, request).also { OtpStatus.report(R.string.otp_sent) }
-    }
 }
 
+internal fun Context.otpOffer(target: FillTarget, request: FillRequest?): FillResponse =
+    OtpOffer(this, target, request, FillTickets.issue(target)).build(null, false)
+
+// Only retain the presentation spec, never the original form or FillRequest.
+// Both menus use the same one-shot system authentication callback.
 @Suppress("DEPRECATION")
-internal fun Context.otpOffer(target: FillTarget, request: FillRequest?): FillResponse {
-    val action = Intent(this, OtpFillActivity::class.java).setAction("dev.rustmail.FILL")
-        .setData(Uri.Builder().scheme("rustmail").authority("fill").appendPath(FillTickets.issue(target)).build())
-    // Android attaches EXTRA_ASSIST_STRUCTURE to the explicit, one-shot intent.
-    val pending = PendingIntent.getActivity(this, 0, action, PendingIntent.FLAG_ONE_SHOT or
+private class OtpOffer(private val context: Context, private val target: FillTarget,
+                       request: FillRequest?, nonce: String) {
+    private val action = Intent(context, OtpFillActivity::class.java).setAction("dev.rustmail.FILL")
+        .setData(Uri.Builder().scheme("rustmail").authority("fill").appendPath(nonce).build())
+    private val pending = PendingIntent.getActivity(context, 0, action, PendingIntent.FLAG_ONE_SHOT or
         (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0))
-    val presentation = otpPresentation()
-    val dataset = Dataset.Builder(presentation).setAuthentication(pending.intentSender)
-    for (id in target.ids) dataset.setValue(id, null, presentation)
-    if (Build.VERSION.SDK_INT >= 30 && request != null) {
-        // Dropdown fallback stays intact if the keyboard has no compatible inline style.
-        runCatching {
-            val spec = request.inlineSuggestionsRequest?.inlinePresentationSpecs?.firstOrNull {
-                UiVersions.getVersions(it.style).contains(UiVersions.INLINE_UI_VERSION_1)
-            } ?: return@runCatching
-            val attribution = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE)
-            val inline = InlineSuggestionUi.newContentBuilder(attribution)
-                .setTitle(getString(R.string.fetch_code)).build()
-            dataset.setInlinePresentation(android.service.autofill.InlinePresentation(inline.slice, spec, false))
+    private val inlineSpec: Any? = if (Build.VERSION.SDK_INT >= 30) runCatching {
+        request?.inlineSuggestionsRequest?.inlinePresentationSpecs?.firstOrNull {
+            UiVersions.getVersions(it.style).contains(UiVersions.INLINE_UI_VERSION_1)
         }
+    }.getOrNull() else null
+
+    fun build(code: String?, delayed: Boolean): FillResponse {
+        val title = if (code == null) context.getString(R.string.auto_suggestion)
+            else context.getString(R.string.auto_ready, code)
+        val presentation = context.otpPresentation(title)
+        val dataset = Dataset.Builder(presentation).setAuthentication(pending.intentSender)
+        for (id in target.ids) dataset.setValue(id, null, presentation)
+        if (Build.VERSION.SDK_INT >= 30 && inlineSpec != null) {
+            runCatching {
+                val spec = inlineSpec as android.widget.inline.InlinePresentationSpec
+                val attribution = PendingIntent.getBroadcast(context, 0,
+                    Intent(context, MailActionReceiver::class.java).setAction("dev.rustmail.ATTRIBUTION"),
+                    PendingIntent.FLAG_IMMUTABLE)
+                val inline = InlineSuggestionUi.newContentBuilder(attribution).setTitle(title).build()
+                dataset.setInlinePresentation(android.service.autofill.InlinePresentation(inline.slice, spec, false))
+            }
+        }
+        val response = FillResponse.Builder().addDataset(dataset.build())
+        if (delayed && Build.VERSION.SDK_INT >= 33) response.setFlags(FillResponse.FLAG_DELAY_FILL)
+        return response.build()
     }
-    return FillResponse.Builder().addDataset(dataset.build()).build()
 }

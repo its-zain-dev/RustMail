@@ -30,6 +30,7 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
         val mail = applicationContext.mail
         val requested = inputData.getString("account").orEmpty()
         val history = inputData.getString("history").orEmpty()
+        val receiveOnly = inputData.getBoolean("receiveOnly", false)
         var retry = false
         for (account in mail.accounts().filter { requested.isEmpty() || it.id == requested }) {
             try {
@@ -37,7 +38,7 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
                     val seen = mail.prefs.getString("history-push/${account.id}", null)?.toBigIntegerOrNull()
                     val incoming = history.toBigIntegerOrNull()
                     if (seen != null && incoming != null && incoming <= seen) return@serial
-                    suspend fun sync(token: String) = mail.call("sync", "account" to account.id, "receiveOnly" to (incoming != null),
+                    suspend fun sync(token: String) = mail.call("sync", "account" to account.id, "receiveOnly" to (receiveOnly || incoming != null),
                         "token" to token, "otp" to mail.enabled("otp", account.id)) as JSONObject
                     var token = mail.token(account)
                     val result = try { sync(token) } catch (failure: MailFault) {
@@ -67,7 +68,7 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
                     if (cursor != null && (seen == null || cursor > seen)) mail.prefs.edit()
                         .putString("history-push/${account.id}", cursor.toString()).apply()
                     if (incoming != null && (cursor == null || cursor < incoming)) retry = true
-                    if (incoming == null) {
+                    if (incoming == null && !receiveOnly) {
                         try {
                             mail.renewWatch(account, token)
                             mail.prefs.edit().remove("watch-error/${account.id}").apply()
@@ -146,9 +147,12 @@ internal object MailNotifications {
             .setVisibility(if (privateMode || locked || hasOtp) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
             .setGroup("rustmail/$account")
         if (hasOtp) {
+            val copy = if (locked) PendingIntent.getActivity(context, 0,
+                action(context, account, id, "copy", OtpFillActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                else receiverIntent(context, account, id, "copy")
             notification.addAction(NotificationCompat.Action.Builder(0, context.getString(R.string.copy_code),
-                PendingIntent.getActivity(context, 0, action(context, account, id, "copy", OtpFillActivity::class.java),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).setAuthenticationRequired(true).build())
+                copy).setAuthenticationRequired(true).build())
         }
         if (!locked) {
             val archive = NotificationCompat.Action.Builder(0, context.getString(R.string.archive),
@@ -199,6 +203,23 @@ class MailActionReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 when (intent.action) {
+                    "dev.rustmail.copy" -> {
+                        val message = context.mail.call("message", "account" to account, "id" to id).objectOrNull()
+                            ?: return@launch
+                        val code = context.mail.call("otp", "account" to account, "id" to id).textOrNull()
+                        if (context.mail.prefs.getBoolean("app_lock", false) ||
+                            !context.mail.enabled("otp", account) ||
+                            context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return@launch
+                        val usable = code != null && UsedCodes.ledger.claim(account, id,
+                            message.getLong("date"), System.currentTimeMillis())
+                        if (usable) copySensitive(context, checkNotNull(code))
+                        if (!usable || Build.VERSION.SDK_INT < 33) {
+                            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                android.widget.Toast.makeText(context, if (usable) R.string.copied else R.string.code_expired,
+                                    android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                     "dev.rustmail.archive" -> context.mail.queueChange(account, id, "modify", remove = listOf("INBOX"))
                     "dev.rustmail.reply" -> {
                         val body = RemoteInput.getResultsFromIntent(intent)?.getCharSequence("reply_body")
@@ -241,6 +262,9 @@ internal fun copySensitive(context: Context, value: String) {
         putBoolean("android.content.extra.IS_SENSITIVE", true)
     }
     clipboard.setPrimaryClip(clip)
+    // Background notification actions can write the clipboard. Do not try to
+    // read it back without a focused window. Android marks the clip sensitive.
+    if (Build.VERSION.SDK_INT >= 29 && (context !is android.app.Activity || !context.hasWindowFocus())) return
     val timestamp = clipboard.primaryClipDescription?.timestamp
     android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
         if (Build.VERSION.SDK_INT >= 28 && timestamp != null && clipboard.primaryClipDescription?.timestamp == timestamp) {

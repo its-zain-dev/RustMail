@@ -19,7 +19,7 @@
             </intent-filter>
         </activity>
         <activity android:name=".OtpFillActivity" android:exported="false" android:excludeFromRecents="true"
-            android:theme="@style/OtpPrompt" />
+            android:taskAffinity="" android:theme="@style/OtpPrompt" />
         <service android:name=".CodeTile" android:exported="true"
             android:label="@string/fetch_code" android:icon="@drawable/ic_mail"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
