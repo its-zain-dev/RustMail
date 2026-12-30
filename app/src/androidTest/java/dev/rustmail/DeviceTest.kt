@@ -99,6 +99,24 @@ class DeviceTest {
         }
     }
 
+    @Test fun quickSettingsCodeLookupRequiresSystemTileBinding() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val component = android.content.ComponentName(context, CodeTile::class.java)
+        val tile = context.packageManager.getServiceInfo(component, 0)
+        assertEquals("android.permission.BIND_QUICK_SETTINGS_TILE", tile.permission)
+        assertFalse(context.packageManager.getActivityInfo(
+            android.content.ComponentName(context, OtpFillActivity::class.java), 0).exported)
+    }
+
+    @Test fun pushFileRoundTripsOnlyClientValues() {
+        val config = PushConfig("mail-app", "1234567890", "1:1234567890:android:123456789abcdef0",
+            "AIza" + "x".repeat(35), "1234567890-example.apps.googleusercontent.com",
+            "projects/mail-app/topics/inbox", "https://mail.example.org")
+        assertEquals(config.relay, PushConfig.parse(config.encode()).relay)
+        val invalid = org.json.JSONObject(config.encode()).put("private_key", "invalid")
+        assertTrue(runCatching { PushConfig.parse(invalid.toString()) }.isFailure)
+    }
+
     @Test fun launcherOpensOnNewInstall() {
         androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { assertFalse(it.isFinishing) }

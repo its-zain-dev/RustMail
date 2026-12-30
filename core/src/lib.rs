@@ -127,9 +127,17 @@ async fn execute(store: &mut Store, request: Value) -> Result<Value> {
         }
         "sync" => {
             let gmail = token()?;
-            let send_result = gmail.flush(store, account, &email).await;
-            let result = gmail.sync(store, account, request["otp"] == true).await?;
-            send_result?;
+            let send_error = if request["receiveOnly"] == true {
+                None
+            } else {
+                gmail.flush(store, account, &email).await.err()
+            };
+            let mut result = gmail.sync(store, account, request["otp"] == true).await?;
+            // The history cursor was committed. Deliver this batch even if a
+            // separate queued operation needs a retry.
+            if let Some(error) = send_error {
+                result["sendError"] = json!(error.to_string());
+            }
             result
         }
         "search" => {
@@ -243,25 +251,32 @@ async fn execute(store: &mut Store, request: Value) -> Result<Value> {
                     Method::POST,
                     "watch",
                     &[],
-                    Some(json!({"topicName":field(&request,"topic")?})),
+                    Some(
+                        json!({"topicName":field(&request,"topic")?, "labelIds":["INBOX"],
+                        "labelFilterBehavior":"include"}),
+                    ),
                 )
                 .await?
         }
         "stop" => token()?.request(Method::POST, "stop", &[], None).await?,
-        "freshCode" => {
-            let domains: Vec<String> = serde_json::from_value(request["domains"].clone())?;
-            let sender = request["sender"].as_str().map(str::to_owned);
-            if domains.len() > 64 || (domains.is_empty() && sender.is_none()) {
-                return Err(Error::Input);
-            }
-            let destination = otp::Destination { domains, sender };
+        "freshCode" | "manualCopyChoices" => {
+            let destination = if operation == "freshCode" {
+                let domains: Vec<String> = serde_json::from_value(request["domains"].clone())?;
+                let sender = request["sender"].as_str().map(str::to_owned);
+                if domains.len() > 64 || (domains.is_empty() && sender.is_none()) {
+                    return Err(Error::Input);
+                }
+                Some(otp::Destination { domains, sender })
+            } else {
+                None
+            };
             let gmail = token()?;
             tokio::time::timeout(std::time::Duration::from_secs(7), async {
                 let profile = gmail.get("profile", &[]).await?;
                 if !required(&profile["emailAddress"])?.eq_ignore_ascii_case(&email) {
                     return Err(Error::Auth);
                 }
-                gmail.fresh_code(&email, &destination).await
+                gmail.fresh_code(&email, destination.as_ref()).await
             })
             .await
             .map_err(|_| Error::Network)??

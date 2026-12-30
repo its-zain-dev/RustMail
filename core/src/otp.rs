@@ -44,11 +44,14 @@ pub fn verified_sender(from: &str, headers: &[&str]) -> Option<String> {
     }
     let passed = result.split(';').any(|clause| {
         let mut fields = clause.split_whitespace();
-        fields.next() == Some("dmarc=pass")
+        fields
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dmarc=pass"))
             && fields.any(|field| {
-                field
-                    .strip_prefix("header.from=")
-                    .is_some_and(|value| value.trim_matches('"').eq_ignore_ascii_case(domain))
+                field.split_once('=').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("header.from")
+                        && value.trim_matches('"').eq_ignore_ascii_case(domain)
+                })
             })
     });
     passed.then_some(address)
@@ -63,6 +66,10 @@ fn normalize(text: &str) -> String {
             _ => character,
         })
         .collect()
+}
+
+pub fn looks_like_code(message: &Message) -> bool {
+    CONTEXT.is_match(&message.subject) || CONTEXT.is_match(&message.snippet)
 }
 
 pub fn extract(
@@ -94,7 +101,8 @@ pub fn extract(
         compact(
             &message
                 .body
-                .as_deref()?
+                .as_deref()
+                .unwrap_or_default()
                 .chars()
                 .take(6000)
                 .collect::<String>()
@@ -150,10 +158,20 @@ pub struct Destination {
 }
 
 impl Destination {
+    // Headers are only a prefilter for fetching a candidate. Never authorize a
+    // fill from From alone. latest() still requires Gmail authentication results.
+    pub fn candidate(&self, message: &Message) -> bool {
+        sender(&message.from).is_some_and(|address| self.matches(&address))
+    }
+
     pub fn accepts(&self, message: &Message) -> bool {
-        let Some(address) = message.verified_sender.as_deref() else {
-            return false;
-        };
+        message
+            .verified_sender
+            .as_deref()
+            .is_some_and(|address| self.matches(address))
+    }
+
+    fn matches(&self, address: &str) -> bool {
         if let Some(expected) = self.sender.as_deref() {
             return !expected.is_empty() && expected.eq_ignore_ascii_case(address);
         }
@@ -248,6 +266,35 @@ mod tests {
         assert!(extract(&message, "me@example.org", None, 900_000).is_none());
         message.body = Some("Verification code: 299501.".into());
         assert!(extract(&message, "me@example.org", None, 501_000).is_none());
+    }
+
+    #[test]
+    fn metadata_can_offer_copy_but_cannot_authorize_an_unverified_sender() {
+        let mut m = message();
+        m.from = "Canva <no-reply@canva.com>".into();
+        m.subject = "Your Canva code is 483920".into();
+        m.body = None;
+        m.verified_sender = None;
+        let dest = Destination {
+            sender: None,
+            domains: vec!["canva.com".into()],
+        };
+        assert!(looks_like_code(&m));
+        assert!(dest.candidate(&m));
+        assert!(dest
+            .latest(&[m.clone()], "me@example.org", 501_000)
+            .is_none());
+        assert!(extract(&m, "me@example.org", None, 501_000).is_none());
+        m.verified_sender = verified_sender(
+            &m.from,
+            &["mx.google.com; dkim=pass;\r\n DMARC=pass (p=reject) header.from=canva.com"],
+        );
+        assert_eq!(
+            extract(&m, "me@example.org", None, 501_000).as_deref(),
+            Some("483920")
+        );
+        m.snippet = "Login code 567891".into();
+        assert!(extract(&m, "me@example.org", None, 501_000).is_none());
     }
 
     #[test]

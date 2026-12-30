@@ -12,8 +12,8 @@ android {
         applicationId = "dev.rustmail"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.2.0"
+        versionCode = 5
+        versionName = "0.2.1"
         val keys = listOf("RELAY_URL", "WATCH_TOPIC", "GOOGLE_WEB_CLIENT_ID",
             "FIREBASE_APP_ID", "FIREBASE_API_KEY", "FIREBASE_PROJECT_ID", "FIREBASE_SENDER_ID")
         for (key in keys) {

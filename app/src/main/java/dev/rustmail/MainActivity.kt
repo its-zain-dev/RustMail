@@ -3,7 +3,6 @@ package dev.rustmail
 import android.Manifest
 import android.accounts.AccountManager
 import android.app.Activity
-import android.app.KeyguardManager
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -67,6 +66,27 @@ class MainActivity : FragmentActivity() {
     private val login by viewModels<GoogleLogin>()
     private var screenIssue by mutableStateOf<Int?>(null)
     private val uiMutex = Mutex()
+    private var refreshAfter = 0L
+    private var pendingConfig by mutableStateOf<PushConfig?>(null)
+    private val chooseConfig = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) perform {
+            pendingConfig = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    checkNotNull(contentResolver.openInputStream(uri)).bufferedReader().use { reader ->
+                        val data = StringBuilder()
+                        val chunk = CharArray(1024)
+                        while (true) {
+                            val count = reader.read(chunk)
+                            if (count < 0) break
+                            require(data.length + count <= 8192)
+                            data.append(chunk, 0, count)
+                        }
+                        PushConfig.parse(data.toString())
+                    }
+                }.getOrElse { throw MailFault("push_config_invalid") }
+            }
+        }
+    }
 
     private val pickAccount = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val email = if (result.resultCode == Activity.RESULT_OK) {
@@ -109,7 +129,15 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
-        if (!appLocked()) MailSync.enqueue(this)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now >= refreshAfter) {
+            refreshAfter = now + 20_000
+            MailSync.enqueue(this, foreground = true)
+        }
     }
 
     override fun onStop() {
@@ -244,6 +272,7 @@ class MainActivity : FragmentActivity() {
         "invalid_input" -> R.string.invalid_input
         "attachment_too_large" -> R.string.attachment_limit
         "push_enrollment_failed" -> R.string.push_failed
+        "push_config_invalid" -> R.string.push_invalid
         else -> R.string.operation_failed
     }
 
@@ -306,15 +335,7 @@ class MainActivity : FragmentActivity() {
             val account = pendingIntent.getStringExtra("account") ?: return@LaunchedEffect
             val id = pendingIntent.getStringExtra("message") ?: return@LaunchedEffect
             val message = mail.call("message", "account" to account, "id" to id).objectOrNull()
-            if (pendingIntent.action == "dev.rustmail.copy") {
-                val keyguard = getSystemService(KeyguardManager::class.java)
-                val code = if (keyguard.isDeviceLocked || !mail.enabled("otp", account)) null else
-                    mail.call("otp", "account" to account, "id" to id).textOrNull()
-                if (code != null) {
-                    copySensitive(this@MainActivity, code)
-                    snack.showSnackbar(getString(R.string.copied))
-                } else snack.showSnackbar(getString(R.string.code_expired))
-            } else if (message != null) {
+            if (message != null) {
                 detail = MailRow(account, message)
                 page = "detail"
             }
@@ -804,8 +825,10 @@ class MainActivity : FragmentActivity() {
             }
             if (accounts.isNotEmpty()) {
                 val manager = getSystemService(android.view.autofill.AutofillManager::class.java)
+                val otpStatus by OtpStatus.state.collectAsState()
                 var active by remember { mutableStateOf(false) }
                 androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+                    change++
                     active = manager?.hasEnabledAutofillServices() == true
                     onPauseOrDispose { }
                 }
@@ -834,6 +857,38 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                         Text(stringResource(R.string.otp_chrome), style = MaterialTheme.typography.bodySmall)
+                        if (active) Text(stringResource(otpStatus), color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodyMedium)
+                        HorizontalDivider()
+                        Text(stringResource(R.string.tile_explain), style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = { addCodeTile() }) { Text(stringResource(R.string.add_tile)) }
+                    }
+                }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(stringResource(R.string.notifications), style = MaterialTheme.typography.titleLarge)
+                        if (!MailNotifications.available(context)) {
+                            Text(stringResource(R.string.notices_off), color = MaterialTheme.colorScheme.error)
+                            OutlinedButton(onClick = {
+                                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                            }) { Text(stringResource(R.string.notice_settings)) }
+                        }
+                        if (Build.VERSION.SDK_INT >= 28 &&
+                            getSystemService(android.app.ActivityManager::class.java).isBackgroundRestricted) {
+                            Text(stringResource(R.string.background_limited), color = MaterialTheme.colorScheme.error)
+                            OutlinedButton(onClick = {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:$packageName")))
+                            }) { Text(stringResource(R.string.app_details)) }
+                        }
+                        val config = mail.push
+                        if (config == null) {
+                            Text(stringResource(R.string.push_unconfigured), style = MaterialTheme.typography.bodyMedium)
+                            OutlinedButton(onClick = { chooseConfig.launch(arrayOf("application/json", "text/plain")) }) {
+                                Text(stringResource(R.string.import_push))
+                            }
+                        } else Text(stringResource(R.string.relay_set, config.relay))
                     }
                 }
             }
@@ -842,8 +897,24 @@ class MainActivity : FragmentActivity() {
                 Text(account.email, style = MaterialTheme.typography.titleMedium)
                 val error = remember(account, settingsState) { mail.prefs.getString("sync-error/${account.id}", null) }
                 if (error != null) Text(stringResource(R.string.sync_attention), color = MaterialTheme.colorScheme.error)
+                val last = mail.prefs.getLong("last-sync/${account.id}", 0)
+                if (last > 0) Text(stringResource(R.string.sync_at, DateFormat.getDateTimeInstance(
+                    DateFormat.SHORT, DateFormat.SHORT).format(Date(last))), style = MaterialTheme.typography.bodySmall)
+                if (mail.pushConfigured()) {
+                    val expires = mail.prefs.getLong("watch/${account.id}", 0)
+                    val signal = mail.prefs.getLong("last-push/${account.id}", 0)
+                    val status = when {
+                        mail.enabled("watch-error", account.id) -> R.string.watch_failed
+                        expires <= System.currentTimeMillis() -> R.string.watch_off
+                        signal == 0L -> R.string.watch_waiting
+                        else -> R.string.watch_received
+                    }
+                    Text(stringResource(status, DateFormat.getTimeInstance().format(Date(signal))),
+                        style = MaterialTheme.typography.bodyMedium)
+                }
                 SwitchRow(stringResource(R.string.notifications), remember(account, settingsState) { mail.enabled("notify", account.id, true) }) {
                     mail.toggle("notify", account.id, it)
+                    if (mail.pushConfigured()) MailSync.enqueue(context, account.id)
                     if (it) noticePermission() else MailNotifications.cancelAccount(context, account.id)
                     change++
                 }
@@ -856,7 +927,7 @@ class MainActivity : FragmentActivity() {
                     TextButton(onClick = { unlink = account }) { Text(stringResource(R.string.unlink)) }
                     if (mail.pushConfigured()) {
                         TextButton(onClick = { perform {
-                            val option = GetSignInWithGoogleOption.Builder(BuildConfig.GOOGLE_WEB_CLIENT_ID).build()
+                            val option = GetSignInWithGoogleOption.Builder(checkNotNull(mail.push).client).build()
                             val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
                             val credential = CredentialManager.create(context).getCredential(this@MainActivity, request).credential
                             val google = GoogleIdTokenCredential.createFrom(credential.data)
@@ -867,9 +938,17 @@ class MainActivity : FragmentActivity() {
                         } }) { Text(stringResource(R.string.enable_push)) }
                     }
                 }
-                if (!mail.pushConfigured()) Text(stringResource(R.string.push_unconfigured),
-                    style = MaterialTheme.typography.bodySmall)
             }
+        }
+        pendingConfig?.let { config ->
+            AlertDialog(onDismissRequest = { pendingConfig = null },
+                title = { Text(stringResource(R.string.import_push)) },
+                text = { Text(stringResource(R.string.confirm_push, config.project, config.relay)) },
+                confirmButton = { TextButton(onClick = {
+                    pendingConfig = null
+                    perform { mail.configure(config); change++ }
+                }) { Text(stringResource(R.string.save)) } },
+                dismissButton = { TextButton(onClick = { pendingConfig = null }) { Text(stringResource(R.string.cancel)) } })
         }
         unlink?.let { account ->
             AlertDialog(onDismissRequest = { unlink = null }, title = { Text(stringResource(R.string.unlink)) },

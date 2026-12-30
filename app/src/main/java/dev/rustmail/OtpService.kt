@@ -48,6 +48,10 @@ internal const val CHROME_CERT = "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df
 @Suppress("DEPRECATION")
 internal fun signature(context: Context, packageName: String): String? = runCatching {
     val manager = context.packageManager
+    if (packageName == CHROME && Build.VERSION.SDK_INT >= 28 &&
+        manager.hasSigningCertificate(packageName,
+            CHROME_CERT.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+            PackageManager.CERT_INPUT_SHA256)) return CHROME_CERT
     val signatures = if (Build.VERSION.SDK_INT >= 28) {
         manager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners
     } else manager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
@@ -91,9 +95,14 @@ private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
     fun input(): OtpInput {
         val html = view.htmlInfo?.attributes.orEmpty().associate { it.first.lowercase(Locale.ROOT) to it.second }
         val hints = view.autofillHints.orEmpty().toList() + listOfNotNull(html["autocomplete"])
-        val labels = listOfNotNull(view.idEntry, view.hint, html["name"], html["id"], html["aria-label"], html["placeholder"])
+        val labels = listOfNotNull(view.idEntry, view.hint, html["name"], html["id"], html["aria-label"],
+            html["placeholder"], html["label"], html["type"], html["aria-description"])
+        val numeric = html["inputmode"].equals("numeric", true) || html["type"].equals("number", true) ||
+            (view.inputType and android.text.InputType.TYPE_MASK_CLASS) == android.text.InputType.TYPE_CLASS_NUMBER
         val limit = html["maxlength"]?.toIntOrNull() ?: if (Build.VERSION.SDK_INT >= 28) view.maxTextLength else -1
-        return OtpInput(hints, labels, limit)
+        val password = view.inputType and android.text.InputType.TYPE_MASK_CLASS == android.text.InputType.TYPE_CLASS_NUMBER &&
+            view.inputType and android.text.InputType.TYPE_MASK_VARIATION == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        return OtpInput(hints, if (password) labels + "password" else labels, limit, numeric)
     }
 
     fun group(): List<AutofillId>? {
@@ -107,7 +116,13 @@ private data class Node(val view: AssistStructure.ViewNode, val parent: Node?) {
     }
 }
 
-internal fun Context.otpTarget(structure: AssistStructure): FillTarget? {
+// Process-only diagnostic. Do not retain the origin, account, input values or mail.
+internal object OtpStatus {
+    val state = kotlinx.coroutines.flow.MutableStateFlow(R.string.otp_no_request)
+    fun report(reason: Int) { state.value = reason }
+}
+
+internal fun Context.otpTarget(structure: AssistStructure, report: (Int) -> Unit = {}): FillTarget? {
     val pkg = structure.activityComponent?.packageName ?: return null
     val stack = ArrayDeque<Node>()
     for (i in 0 until structure.windowNodeCount) stack.add(Node(structure.getWindowNodeAt(i).rootViewNode, null))
@@ -119,11 +134,13 @@ internal fun Context.otpTarget(structure: AssistStructure): FillTarget? {
         val view = node.view
         if (view.isFocused && node.isText) {
             if (result != null || (pkg != CHROME && view.htmlInfo != null)) return null
-            val input = node.input()
-            val ids = if (input.position != null || input.maxLength == 1) node.group() ?: return null
-                else if (input.isCode) listOf(view.autofillId ?: return null) else return null
+            report(R.string.otp_bad_origin)
             val normalized = node.host?.let { exactDomain(it) ?: return null }
             val destination = resolveOtp(pkg, normalized, node.scheme) ?: return null
+            report(R.string.otp_bad_field)
+            val input = node.input()
+            val ids = if (input.position != null || input.maxLength == 1) node.group() ?: return null
+                else if (input.isCodeFor(destination)) listOf(view.autofillId ?: return null) else return null
             result = FillTarget(ids, destination, if (ids.size == 1) input.maxLength else ids.size)
         }
         if (view.childCount + scanned + stack.size > 4000) return null
@@ -155,7 +172,10 @@ internal fun Context.otpPresentation() = RemoteViews(packageName, android.R.layo
 class OtpService : AutofillService() {
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
         val job: Job = CoroutineScope(Dispatchers.IO).launch {
-            val response = runCatching { offer(request) }.getOrNull()
+            OtpStatus.report(R.string.otp_bad_field)
+            val response = runCatching { offer(request) }.onFailure {
+                OtpStatus.report(R.string.otp_provider_error)
+            }.getOrNull()
             if (!cancellationSignal.isCanceled) callback.onSuccess(response)
         }
         cancellationSignal.setOnCancelListener { job.cancel() }
@@ -166,9 +186,11 @@ class OtpService : AutofillService() {
     @Suppress("DEPRECATION")
     private suspend fun offer(request: FillRequest): FillResponse? {
         if (getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return null
-        val target = otpTarget(request.fillContexts.lastOrNull()?.structure ?: return null) ?: return null
+        val target = otpTarget(request.fillContexts.lastOrNull()?.structure ?: return null, OtpStatus::report)
+            ?: return null
+        OtpStatus.report(R.string.otp_no_account)
         if (mail.accounts().none { mail.enabled("otp", it.id) && target.destination.allows(it.id) }) return null
-        return otpOffer(target, request)
+        return otpOffer(target, request).also { OtpStatus.report(R.string.otp_sent) }
     }
 }
 

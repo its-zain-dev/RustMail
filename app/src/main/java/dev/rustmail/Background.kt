@@ -37,7 +37,7 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
                     val seen = mail.prefs.getString("history-push/${account.id}", null)?.toBigIntegerOrNull()
                     val incoming = history.toBigIntegerOrNull()
                     if (seen != null && incoming != null && incoming <= seen) return@serial
-                    suspend fun sync(token: String) = mail.call("sync", "account" to account.id,
+                    suspend fun sync(token: String) = mail.call("sync", "account" to account.id, "receiveOnly" to (incoming != null),
                         "token" to token, "otp" to mail.enabled("otp", account.id)) as JSONObject
                     var token = mail.token(account)
                     val result = try { sync(token) } catch (failure: MailFault) {
@@ -46,25 +46,38 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
                         token = mail.token(account)
                         sync(token)
                     }
+                    mail.prefs.edit().remove("sync-error/${account.id}")
+                        .putLong("last-sync/${account.id}", System.currentTimeMillis()).apply()
                     MailEvents.changed()
-                    if (mail.enabled("notify", account.id, true)) {
+                    if (mail.alerting(account.id)) {
                         for (id in result.array("changed").strings().take(25)) {
                             val message = mail.call("message", "account" to account.id, "id" to id).objectOrNull() ?: continue
                             val age = System.currentTimeMillis() - message.optLong("date")
-                            if (age !in 0..30 * 60_000) continue
+                            if (!notifyAge(age, result.optBoolean("initial"))) continue
                             val notified = mail.prefs.getStringSet("notified/${account.id}", emptySet()).orEmpty()
                             if (id in notified) continue
                             val code = if (mail.enabled("otp", account.id)) {
                                 mail.call("otp", "account" to account.id, "id" to id).textOrNull()
                             } else null
-                            MailNotifications.show(applicationContext, account.id, message, code != null)
+                            if (!MailNotifications.show(applicationContext, account.id, message, code != null)) continue
                             mail.prefs.edit().putStringSet("notified/${account.id}", (notified.toList().takeLast(199) + id).toSet()).apply()
                         }
                     }
-                    if (incoming != null) mail.prefs.edit()
-                        .putString("history-push/${account.id}", incoming.toString()).apply()
-                    mail.prefs.edit().remove("sync-error/${account.id}").apply()
-                    mail.renewWatch(account, token)
+                    val cursor = result.optString("cursor").toBigIntegerOrNull()
+                    if (cursor != null && (seen == null || cursor > seen)) mail.prefs.edit()
+                        .putString("history-push/${account.id}", cursor.toString()).apply()
+                    if (incoming != null && (cursor == null || cursor < incoming)) retry = true
+                    if (incoming == null) {
+                        try {
+                            mail.renewWatch(account, token)
+                            mail.prefs.edit().remove("watch-error/${account.id}").apply()
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) {
+                            mail.prefs.edit().putBoolean("watch-error/${account.id}", true).apply()
+                            retry = true
+                        }
+                    }
+                    result.optString("sendError").takeIf { it.isNotEmpty() }?.let { throw MailFault(it) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -79,12 +92,17 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
     }
 }
 
+internal fun notifyAge(age: Long, initial: Boolean): Boolean =
+    age >= -15_000L && (!initial || age <= 30 * 60_000L) && age <= 24 * 60 * 60_000L
+
 class MailPush : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val slot = message.data["slot"] ?: return
         val history = message.data["history"] ?: return
         if (!slot.matches(Regex("[0-9a-f-]{36}")) || history.length !in 1..24 || history.any { it !in '0'..'9' }) return
-        MailSync.enqueue(this, slot, history)
+        if (!mail.pushConfigured()) return
+        mail.prefs.edit().putLong("last-push/$slot", System.currentTimeMillis()).apply()
+        MailSync.enqueue(this, slot, history, urgent = message.priority == RemoteMessage.PRIORITY_HIGH)
     }
 
     override fun onNewToken(token: String) {
@@ -100,9 +118,15 @@ internal object MailNotifications {
     private const val CHANNEL = "mail"
     private fun tag(account: String, id: String) = "$account/$id"
 
-    fun show(context: Context, account: String, message: JSONObject, hasOtp: Boolean) {
+    fun available(context: Context): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (!manager.areNotificationsEnabled()) return
+        return manager.areNotificationsEnabled() &&
+            manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    fun show(context: Context, account: String, message: JSONObject, hasOtp: Boolean): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (!available(context)) return false
         manager.createNotificationChannel(NotificationChannel(CHANNEL, context.getString(R.string.inbox),
             NotificationManager.IMPORTANCE_DEFAULT))
         val id = message.getString("id")
@@ -111,14 +135,21 @@ internal object MailNotifications {
         val intent = activityIntent(context, account, id, "open")
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_mail)
-            .setContentTitle(if (locked) context.getString(R.string.new_mail) else message.optString("subject").ifBlank {
+            .setContentTitle(if (locked) context.getString(R.string.new_mail)
+                else if (hasOtp) context.getString(R.string.verification_code)
+                else message.optString("subject").ifBlank {
                 context.getString(R.string.no_subject)
             })
             .setContentText(if (locked) null else message.optString("from"))
             .setContentIntent(intent)
             .setAutoCancel(true)
-            .setVisibility(if (privateMode || locked) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(if (privateMode || locked || hasOtp) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
             .setGroup("rustmail/$account")
+        if (hasOtp) {
+            notification.addAction(NotificationCompat.Action.Builder(0, context.getString(R.string.copy_code),
+                PendingIntent.getActivity(context, 0, action(context, account, id, "copy", OtpFillActivity::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).setAuthenticationRequired(true).build())
+        }
         if (!locked) {
             val archive = NotificationCompat.Action.Builder(0, context.getString(R.string.archive),
                 receiverIntent(context, account, id, "archive")).setAuthenticationRequired(true).build()
@@ -128,11 +159,10 @@ internal object MailNotifications {
                 .setAuthenticationRequired(true).build()
             notification.addAction(archive).addAction(reply)
         }
-        if (hasOtp) {
-            notification.addAction(NotificationCompat.Action.Builder(0, context.getString(R.string.copy_code),
-                activityIntent(context, account, id, "copy")).setAuthenticationRequired(true).build())
-        }
-        manager.notify(tag(account, id), 1, notification.build())
+        return try {
+            manager.notify(tag(account, id), 1, notification.build())
+            true
+        } catch (_: SecurityException) { false }
     }
 
     private fun action(context: Context, account: String, id: String, name: String, component: Class<*>) =

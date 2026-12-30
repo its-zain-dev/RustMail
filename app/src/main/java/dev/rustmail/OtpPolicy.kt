@@ -4,11 +4,12 @@ import java.util.Locale
 
 // These are explicit first-party login hosts, never suffix or brand-name matches.
 // A host such as site.example.com.attacker.net cannot claim example.com mail.
+internal val canvaHosts = setOf("canva.com", "www.canva.com", "auth.canva.com", "login.canva.com")
 private val issuers = buildMap<String, Set<String>> {
     fun service(hosts: List<String>, vararg senders: String) {
         hosts.forEach { put(it, senders.toSet()) }
     }
-    service(listOf("canva.com", "www.canva.com", "auth.canva.com", "login.canva.com"),
+    service(canvaHosts.toList(),
         "canva.com", "mail.canva.com", "email.canva.com", "send.canva.com", "e.canva.com")
     service(listOf("auth.openai.com", "chatgpt.com", "auth0.openai.com"),
         "openai.com", "tm.openai.com", "tm1.openai.com")
@@ -54,15 +55,20 @@ internal fun destination(
 
 private val explicit = setOf("smsotpcode", "emailotpcode", "one-time-code", "onetimecode", "otp")
 private val otpName = Regex("""(?:^|[^a-z0-9])(?:otp|(?:two.factor|2fa|mfa|verification|verify|auth|email|login|one.time|one.?time.?password)[ _-]?(?:code|otp)|رمز (?:التحقق|التأكيد|الدخول)|كود التحقق)(?:$|[^a-z0-9])""")
-private val unsafeName = Regex("""(?:password|credit.card|cc-csc|cvv|cvc|postal|zip.code|بطاقة|كلمة المرور)""")
+private val unsafeName = Regex("""(?:password|credit.card|cc-csc|cvv|cvc|postal|zip.?code|promo|coupon|discount|voucher|gift.?card|billing|بطاقة|كلمة المرور)""")
 
-internal fun isCodeField(hints: List<String>, names: List<String>, maxLength: Int): Boolean {
+internal fun isCodeField(hints: List<String>, names: List<String>, maxLength: Int,
+                         canvaNumeric: Boolean = false): Boolean {
     if (maxLength in 1..3) return false // never put a whole code into a single-digit box
     val tokens = hints.flatMap { it.lowercase(Locale.ROOT).split(' ') }
     val label = names.joinToString(" ").lowercase(Locale.ROOT)
-    if (tokens.any { it.startsWith("cc-") || it.contains("password") } || unsafeName.containsMatchIn(label)) return false
+    if (tokens.any { it.startsWith("cc-") || unsafeName.containsMatchIn(it) } ||
+        unsafeName.containsMatchIn(label)) return false
     if (tokens.any { it in explicit }) return true
-    return otpName.containsMatchIn(label)
+    if (names.any { otpName.containsMatchIn(it.lowercase(Locale.ROOT)) }) return true
+    return canvaNumeric && tokens.all { it.isBlank() || it == "off" || it == "on" || it == "code" } &&
+        (maxLength <= 0 || maxLength == 6) &&
+        names.any { it.trim().trimEnd(':').lowercase(Locale.ROOT) in setOf("code", "الرمز", "رمز", "الكود") }
 }
 
 internal const val OTP_TTL = 300_000L
@@ -84,10 +90,15 @@ internal class Redemptions {
 
 // Only fill a group if every sibling is explicitly identified as a code digit
 // or Android supplies the complete ordered set of character-position hints.
-internal data class OtpInput(val hints: List<String>, val labels: List<String>, val maxLength: Int) {
+internal data class OtpInput(val hints: List<String>, val labels: List<String>, val maxLength: Int,
+                             val numeric: Boolean = false) {
     private val positionHint = Regex("(?i)(?:sms|email)OTPCode([1-8])")
     val position = hints.firstNotNullOfOrNull { positionHint.matchEntire(it)?.groupValues?.get(1)?.toInt() }
-    val isCode get() = isCodeField(hints, labels, maxLength)
+    fun isCodeFor(target: OtpDestination): Boolean {
+        val canva = target.pkg == CHROME && target.cert == CHROME_CERT &&
+            target.domain in canvaHosts && (numeric || maxLength == 6)
+        return isCodeField(hints, labels, maxLength, canva)
+    }
     fun isDigit(index: Int): Boolean {
         if (position != null) return position == index + 1 && maxLength <= 1 &&
             isCodeField(hints + "otp", labels, 0)

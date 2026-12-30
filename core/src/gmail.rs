@@ -106,12 +106,17 @@ impl Gmail {
                     let result = async {
                         let message = gmail.message(&id, false).await?;
                         if otp
-                            && message.verified_sender.is_some()
+                            && (message.verified_sender.is_some()
+                                || crate::otp::looks_like_code(&message))
                             && (message.date == 0
                                 || message.date >= crate::now() - crate::otp::TTL_MS)
                             && message.labels.iter().any(|label| label == "INBOX")
                         {
-                            return gmail.message(&id, true).await;
+                            // A body is optional for a verified code in the subject.
+                            // A failed MIME load must not stall the entire inbox.
+                            if let Ok(full) = gmail.message(&id, true).await {
+                                return Ok(full);
+                            }
                         }
                         Ok(message)
                     }
@@ -137,7 +142,7 @@ impl Gmail {
     pub async fn fresh_code(
         &self,
         email: &str,
-        destination: &crate::otp::Destination,
+        destination: Option<&crate::otp::Destination>,
     ) -> Result<Value> {
         let since = format!("after:{}", (crate::now() - crate::otp::TTL_MS) / 1000);
         let list = self
@@ -153,7 +158,9 @@ impl Gmail {
         let (metadata, _) = self.fetch(ids, false).await?;
         let mut candidates: Vec<_> = metadata
             .into_iter()
-            .filter(|m| destination.accepts(m))
+            .filter(|m| {
+                destination.map_or_else(|| crate::otp::looks_like_code(m), |dest| dest.candidate(m))
+            })
             .collect();
         candidates.sort_by_key(|m| std::cmp::Reverse(m.date));
         // Don't guess on a flood or fetch an unbounded set of message bodies.
@@ -173,7 +180,33 @@ impl Gmail {
                 Err(other) => return Err(other),
             }
         }
-        Ok(match destination.latest(&messages, email, crate::now()) {
+        // A private Quick Settings action has no target app. Offer a manual
+        // copy only after showing the authenticated sender. Never autofill it.
+        let now = crate::now();
+        let Some(destination) = destination else {
+            let senders = messages
+                .iter()
+                .filter_map(|m| m.verified_sender.clone())
+                .collect::<BTreeSet<_>>();
+            let mut options = Vec::new();
+            for sender in senders {
+                let filter = crate::otp::Destination {
+                    sender: Some(sender.clone()),
+                    domains: vec![],
+                };
+                if let Some((message, code)) = filter.latest(&messages, email, now) {
+                    options.push(
+                        json!({"id":message.id,"date":message.date,"code":code,"sender":sender}),
+                    );
+                }
+            }
+            return Ok(if options.is_empty() {
+                Value::Null
+            } else {
+                json!({"options":options})
+            });
+        };
+        Ok(match destination.latest(&messages, email, now) {
             Some((message, code)) => json!({"id":message.id,"date":message.date,"code":code}),
             None => Value::Null,
         })
@@ -270,7 +303,9 @@ impl Gmail {
         } else {
             baseline
         };
-        let (messages, deleted) = self.fetch(ids, otp).await?;
+        let (mut messages, deleted) = self.fetch(ids, otp).await?;
+        // Concurrent fetches finish out of order. Always notify newest first.
+        messages.sort_by_key(|m| std::cmp::Reverse(m.date));
         store.apply_sync(
             account,
             previous.as_deref(),
@@ -288,7 +323,7 @@ impl Gmail {
             })
             .map(|m| &m.id)
             .collect::<Vec<_>>();
-        Ok(json!({"changed":changed,"initial":previous.is_none()}))
+        Ok(json!({"changed":changed,"initial":previous.is_none(),"cursor":next}))
     }
 
     pub async fn attachment(&self, id: &str, attachment: &Attachment) -> Result<FileData> {
@@ -507,7 +542,10 @@ fn parse_message(json: &Value, full: bool) -> Result<Message> {
         collect_parts(payload, &mut parts)?;
     }
     let from = header("from");
-    let verified_sender = if headers.get("from").is_some_and(|values| values.len() == 1) {
+    // Never use a sender-supplied Date header to establish OTP freshness.
+    let verified_sender = if val(&json["internalDate"]).parse::<i64>().is_ok()
+        && headers.get("from").is_some_and(|values| values.len() == 1)
+    {
         crate::otp::verified_sender(
             &from,
             headers
@@ -663,6 +701,28 @@ mod tests {
     #[test]
     fn html_renders_without_remote_resources_or_script() {
         assert_eq!(html_text("<p>Hello &amp; hi<script>steal()</script><img src='https://example.com/pixel'></p>").trim(), "Hello & hi");
+    }
+
+    #[test]
+    fn subject_codes_require_gmail_internal_delivery_time() {
+        let mut mail = json!({"id":"a","labelIds":["INBOX","UNREAD"],"payload":{"headers":[
+            {"name":"Date","value":"Thu, 1 Jan 1970 00:01:00 +0000"},
+            {"name":"Subject","value":"Your Canva code is 483920"},
+            {"name":"From","value":"no-reply@canva.com"},
+            {"name":"To","value":"me@example.org"},
+            {"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=canva.com"}
+        ]}});
+        let extract = |mail: &Value| {
+            crate::otp::extract(
+                &parse_message(mail, false).unwrap(),
+                "me@example.org",
+                None,
+                61_000,
+            )
+        };
+        assert!(extract(&mail).is_none());
+        mail["internalDate"] = json!("60000");
+        assert_eq!(extract(&mail).as_deref(), Some("483920"));
     }
 
     #[test]

@@ -27,12 +27,70 @@ const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
 const INVALID: StatusCode = StatusCode::BAD_REQUEST;
 const RETRY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
+// Outside GCE the operator can mount a dedicated FCM-only service account
+// file. Never forward a URI from the file or include the key in the Android client.
+struct LocalSigner {
+    email: String,
+    key: jsonwebtoken::EncodingKey,
+}
+
+impl LocalSigner {
+    fn load(project: &str) -> Option<Self> {
+        let path = env::var_os("GOOGLE_APPLICATION_CREDENTIALS")?;
+        let file = std::fs::File::open(path).expect("FCM service account file");
+        let config: Value = serde_json::from_reader(file).expect("FCM service account JSON");
+        assert!(
+            config["type"] == "service_account" && config["project_id"] == project,
+            "A service account from the configured project is required"
+        );
+        let email = config["client_email"]
+            .as_str()
+            .expect("client email")
+            .to_owned();
+        assert!(email.ends_with(&format!("@{project}.iam.gserviceaccount.com")));
+        let pem = config["private_key"].as_str().expect("missing FCM key");
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("invalid FCM key");
+        Some(Self { email, key })
+    }
+
+    async fn token(&self, http: &Client) -> HttpResult<Value> {
+        const ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+        let now = jsonwebtoken::get_current_timestamp();
+        let assertion = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::RS256),
+            &json!({"iss":self.email,"aud":ENDPOINT,"iat":now,"exp":now+3600,
+                "scope":"https://www.googleapis.com/auth/firebase.messaging"}),
+            &self.key,
+        )
+        .map_err(|_| RETRY)?;
+        http.post(ENDPOINT)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("assertion", assertion.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|_| RETRY)?
+            .error_for_status()
+            .map_err(|_| RETRY)?
+            .json()
+            .await
+            .map_err(|_| RETRY)
+    }
+}
+
+fn fcm_payload(slot: &str, token: &str, history: &str, alerts: bool) -> Value {
+    json!({"message":{"token":token,"data":{"slot":slot,"history":history},
+        "android":{"priority": if alerts {"HIGH"} else {"NORMAL"}, "ttl":"900s", "collapse_key":slot}}})
+}
+
 struct App {
     http: Client,
     metadata: Client,
     db: Mutex<Connection>,
     jwks: Mutex<Option<(Instant, JwkSet)>>,
     fcm: Mutex<Option<(Instant, String)>>,
+    local_signer: Option<LocalSigner>,
     client_id: String,
     push_audience: String,
     push_email: String,
@@ -54,6 +112,8 @@ struct Device {
     slot: String,
     secret: String,
     token: Option<String>,
+    #[serde(default)]
+    alerts: bool,
 }
 #[derive(Deserialize)]
 struct Event {
@@ -139,9 +199,13 @@ impl App {
             let _ = expiry;
             return Ok(token.clone());
         }
-        let value: Value = self.metadata.get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+        let value: Value = if let Some(signer) = &self.local_signer {
+            signer.token(&self.http).await?
+        } else {
+            self.metadata.get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
             .header("Metadata-Flavor", "Google").send().await.map_err(|_| RETRY)?
-            .error_for_status().map_err(|_| RETRY)?.json().await.map_err(|_| RETRY)?;
+            .error_for_status().map_err(|_| RETRY)?.json().await.map_err(|_| RETRY)?
+        };
         let token = value["access_token"].as_str().ok_or(RETRY)?.to_owned();
         let lifetime = value["expires_in"]
             .as_u64()
@@ -160,6 +224,7 @@ impl App {
         token: &str,
         history: &str,
         access: &str,
+        alerts: bool,
     ) -> HttpResult<bool> {
         let response = self
             .http
@@ -168,10 +233,7 @@ impl App {
                 self.project
             ))
             .bearer_auth(access)
-            .json(
-                &json!({"message":{"token":token,"data":{"slot":slot,"history":history},
-                "android":{"priority":"NORMAL","ttl":"900s"}}}),
-            )
+            .json(&fcm_payload(slot, token, history, alerts))
             .send()
             .await
             .map_err(|_| RETRY)?;
@@ -236,11 +298,11 @@ async fn register(
     let db = app.db.lock().await;
     let updated = db
         .execute(
-            "INSERT INTO devices(slot,secret,subscriber,email,token,expires)
-         VALUES (?1,?2,?3,?4,?5,unixepoch()+7776000)
-         ON CONFLICT(slot) DO UPDATE SET token=excluded.token,expires=excluded.expires
+            "INSERT INTO devices(slot,secret,subscriber,email,token,expires,alerts)
+         VALUES (?1,?2,?3,?4,?5,unixepoch()+7776000,?6)
+         ON CONFLICT(slot) DO UPDATE SET token=excluded.token,expires=excluded.expires,alerts=excluded.alerts
          WHERE secret=excluded.secret AND subscriber=excluded.subscriber AND email=excluded.email",
-            params![device.slot, secret, claims.sub, email_hash, token],
+            params![device.slot, secret, claims.sub, email_hash, token, device.alerts],
         )
         .map_err(|_| RETRY)?;
     if updated != 1 {
@@ -258,9 +320,9 @@ async fn update(
     let db = app.db.lock().await;
     let updated = db
         .execute(
-            "UPDATE devices SET token=?3,expires=unixepoch()+7776000
+            "UPDATE devices SET token=?3,expires=unixepoch()+7776000,alerts=?4
         WHERE slot=?1 AND secret=?2 AND expires>unixepoch()",
-            params![device.slot, secret, token],
+            params![device.slot, secret, token, device.alerts],
         )
         .map_err(|_| RETRY)?;
     if updated != 1 {
@@ -336,7 +398,7 @@ async fn push(
             .map_err(|_| RETRY)?;
         let mut query = db
             .prepare(
-                "SELECT slot,token,last FROM devices WHERE email=?1
+                "SELECT slot,token,last,alerts FROM devices WHERE email=?1
             AND token IS NOT NULL LIMIT 100",
             )
             .map_err(|_| RETRY)?;
@@ -346,6 +408,7 @@ async fn push(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .map_err(|_| RETRY)?;
@@ -353,15 +416,15 @@ async fn push(
     };
     let targets = targets
         .into_iter()
-        .filter(|(_, _, last)| newer_than(&history, last))
+        .filter(|(_, _, last, _)| newer_than(&history, last))
         .collect::<Vec<_>>();
     if targets.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
     }
     let access = app.access_token().await?;
     let mut retry = false;
-    for (slot, token, _) in targets {
-        match app.deliver(&slot, &token, &history, &access).await {
+    for (slot, token, _, alerts) in targets {
+        match app.deliver(&slot, &token, &history, &access, alerts).await {
             Ok(true) => {
                 let db = app.db.lock().await;
                 db.execute(
@@ -393,6 +456,21 @@ fn var(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("Missing config {name}"))
 }
 
+fn migrate_preferences(db: &Connection) -> rusqlite::Result<()> {
+    let has: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='alerts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has {
+        db.execute(
+            "ALTER TABLE devices ADD COLUMN alerts INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let db = Connection::open(var("RELAY_DB")).expect("persistent relay database");
@@ -404,6 +482,7 @@ async fn main() {
         );
         CREATE INDEX IF NOT EXISTS devices_email ON devices(email);
         CREATE INDEX IF NOT EXISTS devices_expiry ON devices(expires);").expect("relay schema");
+    migrate_preferences(&db).expect("notification preference migration");
     let email_key = hex::decode(var("RELAY_EMAIL_KEY")).expect("hex email key");
     assert!(
         email_key.len() >= 32,
@@ -425,6 +504,7 @@ async fn main() {
         db: Mutex::new(db),
         jwks: Mutex::new(None),
         fcm: Mutex::new(None),
+        local_signer: LocalSigner::load(&var("FIREBASE_PROJECT_ID")),
         client_id: var("GOOGLE_WEB_CLIENT_ID"),
         push_audience: var("PUSH_AUDIENCE"),
         push_email: var("PUSH_SERVICE_ACCOUNT"),
@@ -467,6 +547,29 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_registrations_default_to_normal_until_notification_opt_in() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE devices (slot TEXT PRIMARY KEY); INSERT INTO devices VALUES ('a')",
+        )
+        .unwrap();
+        migrate_preferences(&db).unwrap();
+        migrate_preferences(&db).unwrap();
+        let enabled: bool = db
+            .query_row("SELECT alerts FROM devices", [], |r| r.get(0))
+            .unwrap();
+        assert!(!enabled);
+        for (enabled, priority) in [(enabled, "NORMAL"), (true, "HIGH")] {
+            let payload = fcm_payload("a", "device", "100", enabled);
+            assert_eq!(payload["message"]["android"]["priority"], priority);
+            assert_eq!(
+                payload["message"]["data"],
+                json!({"slot":"a","history":"100"})
+            );
+        }
+    }
+
     #[test]
     fn parses_gmail_history_and_compares_numerically() {
         assert_eq!(parse_history(&json!(12345)).as_deref(), Some("12345"));

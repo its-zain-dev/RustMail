@@ -20,8 +20,6 @@ import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.Scope
-import com.google.firebase.FirebaseApp
-import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -66,14 +64,7 @@ class RustMailApp : Application() {
     internal val data by lazy { MailData(this) }
     override fun onCreate() {
         super.onCreate()
-        if (BuildConfig.FIREBASE_APP_ID.isNotBlank() && FirebaseApp.getApps(this).isEmpty()) {
-            FirebaseApp.initializeApp(this, FirebaseOptions.Builder()
-                .setApplicationId(BuildConfig.FIREBASE_APP_ID)
-                .setApiKey(BuildConfig.FIREBASE_API_KEY)
-                .setProjectId(BuildConfig.FIREBASE_PROJECT_ID)
-                .setGcmSenderId(BuildConfig.FIREBASE_SENDER_ID)
-                .build())
-        }
+        data.push = PushConfig.load(this)
         MailSync.schedule(this)
     }
 }
@@ -220,8 +211,17 @@ internal class MailData(val context: Context) {
         MailSync.enqueue(context, account)
     }
 
-    fun pushConfigured() = BuildConfig.RELAY_URL.isNotBlank() && BuildConfig.WATCH_TOPIC.isNotBlank() &&
-        BuildConfig.GOOGLE_WEB_CLIENT_ID.isNotBlank() && FirebaseApp.getApps(context).isNotEmpty()
+    @Volatile internal var push: PushConfig? = null
+    fun pushConfigured() = push != null
+
+    fun configure(config: PushConfig) {
+        check(push == null && !prefs.contains("push-config"))
+        config.initialize(context)
+        check(prefs.edit().putString("push-config", config.encode()).commit())
+        push = config
+    }
+
+    fun alerting(account: String) = enabled("notify", account, true) && MailNotifications.available(context)
 
     private fun registration(account: String) = vault.read("relay/$account")?.let { JSONObject(it.decodeToString()) }
 
@@ -229,9 +229,10 @@ internal class MailData(val context: Context) {
         val registration = registration(account.id) ?: json("slot" to account.id,
             "secret" to Base64.encodeToString(ByteArray(32).apply { SecureRandom().nextBytes(this) },
                 Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
-        vault.write("relay/${account.id}", registration.toString().encodeToByteArray())
         val messaging = FirebaseMessaging.getInstance()
         relay("/register", registration, messaging.token.await(), idToken)
+        vault.write("relay/${account.id}", registration.toString().encodeToByteArray())
+        prefs.edit().remove("watch/${account.id}").apply()
         messaging.isAutoInitEnabled = true
         MailSync.enqueue(context, account.id)
     }
@@ -243,10 +244,13 @@ internal class MailData(val context: Context) {
         val token = FirebaseMessaging.getInstance().token.await()
         val previous = vault.read("fcm/${account.id}")?.decodeToString()
         val expires = prefs.getLong("watch/${account.id}", 0)
-        if (expires > now + TimeUnit.DAYS.toMillis(1) && previous == token) return
+        val alerting = alerting(account.id)
+        if (expires > now + TimeUnit.DAYS.toMillis(1) && previous == token &&
+            prefs.contains("push-alerts/${account.id}") && enabled("push-alerts", account.id) == alerting) return
         relay("/device", registration, token)
+        toggle("push-alerts", account.id, alerting)
         val watch = call("watch", "account" to account.id, "token" to accessToken,
-            "topic" to BuildConfig.WATCH_TOPIC) as JSONObject
+            "topic" to checkNotNull(push).topic) as JSONObject
         prefs.edit().putLong("watch/${account.id}", watch.getString("expiration").toLong()).apply()
         vault.write("fcm/${account.id}", token.encodeToByteArray())
     }
@@ -280,7 +284,7 @@ internal class MailData(val context: Context) {
 
     private suspend fun relay(path: String, registration: JSONObject, token: String? = null,
                               identity: String? = null): JSONObject = withContext(Dispatchers.IO) {
-        val uri = URI(BuildConfig.RELAY_URL.trimEnd('/') + path)
+        val uri = URI(checkNotNull(push).relay + path)
         require(uri.scheme == "https" && uri.host != null && uri.userInfo == null)
         val connection = uri.toURL().openConnection() as javax.net.ssl.HttpsURLConnection
         try {
@@ -293,7 +297,7 @@ internal class MailData(val context: Context) {
             if (identity != null) connection.setRequestProperty("Authorization", "Bearer $identity")
             connection.outputStream.use { output ->
                 output.write(json("slot" to registration.getString("slot"), "secret" to registration.getString("secret"),
-                    "token" to token).toString().encodeToByteArray())
+                    "token" to token, "alerts" to alerting(registration.getString("slot"))).toString().encodeToByteArray())
             }
             if (connection.responseCode !in 200..299) throw MailFault("push_enrollment_failed")
             JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
@@ -318,14 +322,27 @@ internal object MailSync {
     private val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
     fun schedule(context: Context) {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork("mail-periodic",
-            ExistingPeriodicWorkPolicy.KEEP, PeriodicWorkRequestBuilder<MailWorker>(30, TimeUnit.MINUTES, 15, TimeUnit.MINUTES)
+            ExistingPeriodicWorkPolicy.UPDATE, PeriodicWorkRequestBuilder<MailWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(network).build())
     }
 
-    fun enqueue(context: Context, account: String? = null, history: String? = null) {
-        WorkManager.getInstance(context).enqueueUniqueWork("mail-sync/${account.orEmpty()}",
-            ExistingWorkPolicy.APPEND_OR_REPLACE, OneTimeWorkRequestBuilder<MailWorker>()
-                .setConstraints(network).setInputData(workDataOf("account" to account.orEmpty(),
-                    "history" to history.orEmpty())).build())
+    fun enqueue(context: Context, account: String? = null, history: String? = null, urgent: Boolean = false,
+                foreground: Boolean = false) {
+        val work = OneTimeWorkRequestBuilder<MailWorker>().setConstraints(network)
+            .setInputData(workDataOf("account" to account.orEmpty(), "history" to history.orEmpty()))
+        // Pre-Android 12 expedited work requires a foreground service.
+        if (urgent && android.os.Build.VERSION.SDK_INT >= 31) {
+            work.setExpedited(androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+        // A backoff on a failed attachment upload must not block an incoming alert.
+        // Use the event id so a retry cannot hold up a newer push for this account.
+        val manager = WorkManager.getInstance(context)
+        if (foreground) {
+            manager.enqueueUniqueWork("mail-resume", ExistingWorkPolicy.KEEP, work.build())
+        } else if (history != null) {
+            manager.enqueueUniqueWork("mail-push/$account/$history", ExistingWorkPolicy.KEEP, work.build())
+        } else {
+            manager.enqueueUniqueWork("mail-sync/${account.orEmpty()}", ExistingWorkPolicy.APPEND_OR_REPLACE, work.build())
+        }
     }
 }

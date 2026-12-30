@@ -59,6 +59,26 @@ class OtpPolicyTest {
         assertFalse(isCodeField(listOf("one-time-code"), emptyList(), 1))
     }
 
+    @Test fun canvaSimpleCodeRequiresTrustedHostAndNumericOrSixDigitField() {
+        val field = OtpInput(emptyList(), listOf("Code"), -1, numeric = true)
+        for (host in canvaHosts) {
+            assertTrue(field.isCodeFor(site(host)!!))
+            assertTrue(field.copy(maxLength = 6, numeric = false).isCodeFor(site(host)!!))
+            assertFalse(field.copy(numeric = false).isCodeFor(site(host)!!))
+            assertFalse(field.copy(maxLength = 4).isCodeFor(site(host)!!))
+            assertFalse(field.copy(hints = listOf("postal-code")).isCodeFor(site(host)!!))
+            assertFalse(field.copy(hints = listOf("cc-csc")).isCodeFor(site(host)!!))
+            for (label in listOf("promoCode", "cvv", "password", "coupon")) {
+                assertFalse(field.copy(labels = listOf("Code", label)).isCodeFor(site(host)!!))
+            }
+        }
+        for (host in listOf("canva.com.example.org", "other.canva.com", "example.com")) {
+            assertFalse(field.isCodeFor(site(host)!!))
+        }
+        val native = destination(emptyList(), "app.example", "cert", null, null, setOf("canva.com"))!!
+        assertFalse(field.isCodeFor(native))
+    }
+
     @Test fun onlyCompleteOrderedDigitGroupsCanShareACode() {
         val cells = (1..6).map { OtpInput(listOf("smsOTPCode$it"), emptyList(), 1) }
         assertTrue(isDigitGroup(cells))

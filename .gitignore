@@ -10,3 +10,9 @@
 *.keystore
 .env
 *.sqlite*
+**/rustmail-push-config/
+**/rustmail-push.json
+**/relay.env
+**/fcm-service-account.json
+**/*firebase-adminsdk*.json
+__pycache__/

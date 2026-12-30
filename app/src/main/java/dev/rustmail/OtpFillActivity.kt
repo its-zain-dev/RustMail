@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -37,7 +38,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 // This is a dataset authentication result, never an exported intent endpoint.
-// The original app stays underneath. No mailbox navigation or clipboard write.
+// The original app stays underneath. The separate private tile action may
+// offer an explicit copy but never creates a dataset or accepts a target.
 class OtpFillActivity : FragmentActivity() {
     private var choices by mutableStateOf<List<MailAccount>>(emptyList())
     private var failure by mutableStateOf<Int?>(null)
@@ -45,6 +47,9 @@ class OtpFillActivity : FragmentActivity() {
     private var busy by mutableStateOf(false)
     private var authenticated = false
     private lateinit var target: FillTarget
+    private var manual = false
+    private var manualOptions by mutableStateOf<List<JSONObject>>(emptyList())
+    private fun destination() = if (manual) null else target.destination
     private var account: MailAccount? = null
 
     @Suppress("DEPRECATION")
@@ -52,6 +57,14 @@ class OtpFillActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setResult(RESULT_CANCELED)
+        manual = intent.action == MANUAL_CODES || intent.action == "dev.rustmail.copy"
+        if (manual) {
+            if (locked()) return finish()
+            title = getString(R.string.tile_confirm)
+            setContent { Panel() }
+            if (mail.prefs.getBoolean("app_lock", false)) unlock() else choose()
+            return
+        }
         val ticket = FillTickets.take(intent.data?.lastPathSegment.orEmpty())
         if (ticket == null || locked()) return finish()
         target = ticket
@@ -93,10 +106,32 @@ class OtpFillActivity : FragmentActivity() {
     private fun choose() {
         lifecycleScope.launch {
             val enabled = runCatching {
-                mail.accounts().filter { mail.enabled("otp", it.id) && target.destination.allows(it.id) }
+                mail.accounts().filter { mail.enabled("otp", it.id) && destination()?.allows(it.id) != false }
             }.getOrNull() ?: return@launch finish()
+            if (intent.action == "dev.rustmail.copy") {
+                val selected = enabled.singleOrNull { it.id == intent.getStringExtra("account") }
+                val id = intent.getStringExtra("message")
+                val copied = runCatching {
+                    if (selected == null || id == null || !valid(selected)) return@runCatching false
+                    val message = mail.call("message", "account" to selected.id, "id" to id).objectOrNull()
+                        ?: return@runCatching false
+                    lifecycle.withResumed { }
+                    val value = mail.call("otp", "account" to selected.id, "id" to id).textOrNull()
+                        ?: return@runCatching false
+                    if (!valid(selected) || locked() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                        !redeemed.claim(selected.id, id, message.getLong("date"), System.currentTimeMillis())) {
+                        return@runCatching false
+                    }
+                    copySensitive(this@OtpFillActivity, value)
+                    MailNotifications.cancel(this@OtpFillActivity, selected.id, id)
+                    true
+                }.getOrDefault(false)
+                if (!isFinishing) android.widget.Toast.makeText(this@OtpFillActivity,
+                    if (copied) R.string.copied else R.string.code_expired, android.widget.Toast.LENGTH_SHORT).show()
+                return@launch finish()
+            }
             when (enabled.size) {
-                0 -> finish()
+                0 -> if (manual) { failure = R.string.otp_no_account } else finish()
                 1 -> fetch(enabled.single())
                 else -> choices = enabled
             }
@@ -106,9 +141,9 @@ class OtpFillActivity : FragmentActivity() {
     private suspend fun valid(selected: MailAccount): Boolean {
         if (isFinishing || locked() || !mail.enabled("otp", selected.id) ||
             (!authenticated && mail.prefs.getBoolean("app_lock", false))) return false
-        val dest = target.destination
+        val dest = destination()
         return withContext(Dispatchers.IO) {
-            dest.allows(selected.id) && resolveOtp(dest.pkg, dest.domain, dest.domain?.let { "https" }) == dest &&
+            (dest == null || (dest.allows(selected.id) && resolveOtp(dest.pkg, dest.domain, dest.domain?.let { "https" }) == dest)) &&
                 selected in mail.accounts()
         }
     }
@@ -117,20 +152,22 @@ class OtpFillActivity : FragmentActivity() {
         if (busy) return
         account = selected
         choices = emptyList()
+        manualOptions = emptyList()
         failure = null
         busy = true
         lifecycleScope.launch {
             try {
                 if (!valid(selected)) return@launch finish()
                 val message = withTimeout(15_000) {
-                    mail.lookupForFill(selected, target.destination) { valid(selected) }
+                    mail.lookupForFill(selected, destination()) { valid(selected) }
                 }
                 if (message == null) {
                     failure = R.string.otp_missing
                     return@launch
                 }
                 if (!valid(selected) || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch finish()
-                complete(selected, message)
+                if (manual) manualOptions = message.array("options").objects()
+                else complete(selected, message)
             } catch (_: TimeoutCancellationException) {
                 failure = R.string.login_network
             } catch (cancel: CancellationException) {
@@ -143,6 +180,31 @@ class OtpFillActivity : FragmentActivity() {
             } finally {
                 busy = false
             }
+        }
+    }
+
+    private fun copyOption(option: JSONObject) {
+        val selected = account ?: return
+        if (!manual || option !in manualOptions || busy) return
+        busy = true
+        lifecycleScope.launch {
+            try {
+                val code = option.getString("code")
+                if (!valid(selected) || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || locked()) {
+                    return@launch finish()
+                }
+                if (!code.matches(Regex("[0-9]{4,8}")) ||
+                    !redeemed.claim(selected.id, option.getString("id"), option.getLong("date"), System.currentTimeMillis())) {
+                    manualOptions = emptyList()
+                    failure = R.string.code_expired
+                    return@launch
+                }
+                copySensitive(this@OtpFillActivity, code)
+                android.widget.Toast.makeText(this@OtpFillActivity, R.string.copied, android.widget.Toast.LENGTH_SHORT).show()
+                finish()
+            } catch (_: Exception) {
+                finish()
+            } finally { busy = false }
         }
     }
 
@@ -190,9 +252,16 @@ class OtpFillActivity : FragmentActivity() {
                                 Text(item.email)
                             }
                         }
+                    } else if (manualOptions.isNotEmpty()) {
+                        for (option in manualOptions) {
+                            Text(option.getString("sender"), style = MaterialTheme.typography.bodyMedium)
+                            Button(onClick = { copyOption(option) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.copy_code))
+                            }
+                        }
                     } else if (failure != null) {
                         Text(stringResource(failure!!))
-                        Button(onClick = { account?.let { fetch(it) } }) { Text(stringResource(R.string.login_retry)) }
+                        if (account != null) Button(onClick = { account?.let { fetch(it) } }) { Text(stringResource(R.string.login_retry)) }
                     } else {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(stringResource(if (busy) R.string.otp_checking else R.string.otp_verifying))
@@ -208,7 +277,7 @@ class OtpFillActivity : FragmentActivity() {
     companion object { private val redeemed = Redemptions() }
 }
 
-private suspend fun MailData.lookupForFill(account: MailAccount, destination: OtpDestination,
+private suspend fun MailData.lookupForFill(account: MailAccount, destination: OtpDestination?,
                                           allowed: suspend () -> Boolean): JSONObject? {
     // Rust checks the profile against the selected account before every lookup.
     suspend fun grant(): String {
@@ -220,7 +289,9 @@ private suspend fun MailData.lookupForFill(account: MailAccount, destination: Ot
     }
     var token = grant()
     var renewed = false
-    suspend fun lookup() = call("freshCode", "account" to account.id, "token" to token,
+    suspend fun lookup() = if (destination == null) {
+        call("manualCopyChoices", "account" to account.id, "token" to token).objectOrNull()
+    } else call("freshCode", "account" to account.id, "token" to token,
         "domains" to JSONArray(destination.issuers.toList()), "sender" to destination.pin?.sender).objectOrNull()
     // Bounded grace period for a message still in transit. No background polling.
     for (pause in listOf(0L, 1_500L, 3_000L)) {
