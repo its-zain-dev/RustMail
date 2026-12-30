@@ -155,8 +155,9 @@ internal class MailData(val context: Context) {
 
     fun authorizationResult(intent: android.content.Intent) = authorization.getAuthorizationResultFromIntent(intent)
 
-    suspend fun connect(result: AuthorizationResult, email: String? = null): MailAccount {
-        val token = result.accessToken ?: throw MailFault("authorization_required")
+    suspend fun connect(result: AuthorizationResult, email: String): MailAccount {
+        val token = result.accessToken?.takeIf { it.isNotBlank() } ?: throw MailFault("authorization_required")
+        if (!result.grantedScopes.containsAll(scopes.map { it.scopeUri })) throw MailFault("scope_denied")
         val connected = call("connect", "token" to token, "email" to email) as JSONObject
         return MailAccount(connected.getString("id"), connected.getString("email"))
     }
@@ -176,9 +177,13 @@ internal class MailData(val context: Context) {
         return token
     }
 
+    suspend fun clearToken(token: String) {
+        authorization.clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
+    }
+
     suspend fun invalidate(account: MailAccount, token: String) {
         verifiedTokens.remove(account.id)
-        authorization.clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
+        clearToken(token)
     }
 
     suspend fun revoke(account: MailAccount) {

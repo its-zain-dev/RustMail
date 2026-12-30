@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -43,7 +44,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.CancellationException
@@ -60,29 +62,27 @@ class MainActivity : FragmentActivity() {
     private var unlocked by mutableStateOf(false)
     private var darkAmoled by mutableStateOf(false)
     private var screenIntent by mutableStateOf<Intent?>(null)
-    private var requestEmail: String? = null
+    private val login by viewModels<GoogleLogin>()
     private var screenIssue by mutableStateOf<Int?>(null)
     private val uiMutex = Mutex()
 
     private val pickAccount = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.let(::connect)
-        }
+        val email = if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+        } else null
+        login.selected(mail, email)
     }
     private val consent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        val email = requestEmail
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            perform {
-                val data = mail.authorizationResult(result.data!!)
-                finishConnect(data, email)
-            }
+        if (result.data?.action == ActivityResultContracts.StartIntentSenderForResult.ACTION_INTENT_SENDER_REQUEST) {
+            login.failedToLaunch()
+        } else {
+            login.consent(mail, result.resultCode == Activity.RESULT_OK, result.data)
         }
     }
     private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestEmail = savedInstanceState?.getString("requestEmail")
         unlocked = !appLocked()
         updateWindow()
         darkAmoled = mail.prefs.getBoolean("amoled", false)
@@ -97,7 +97,10 @@ class MainActivity : FragmentActivity() {
             val colors = if (dark && darkAmoled) base.copy(surface = Color.Black, background = Color.Black,
                 surfaceContainer = Color(0xFF101411), surfaceContainerLow = Color.Black) else base
             MaterialTheme(colorScheme = colors) {
-                if (unlocked) MailScreen() else Surface(Modifier.fillMaxSize()) {
+                if (unlocked) {
+                    MailScreen()
+                    LoginFeedback()
+                } else Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.safeDrawingPadding().fillMaxSize(), contentAlignment = Alignment.Center) {
                         Button(onClick = { biometric { unlocked = true } }) { Text(stringResource(R.string.unlock)) }
                     }
@@ -105,11 +108,6 @@ class MainActivity : FragmentActivity() {
             }
         }
         if (!appLocked()) MailSync.enqueue(this)
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("requestEmail", requestEmail)
-        super.onSaveInstanceState(outState)
     }
 
     override fun onStop() {
@@ -155,24 +153,74 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun selectGoogle() {
-        pickAccount.launch(AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"),
-            null, null, null, null))
+        if (login.state != LoginState.Idle) return
+        val services = GoogleApiAvailability.getInstance()
+        val status = services.isGooglePlayServicesAvailable(this)
+        if (status != ConnectionResult.SUCCESS) {
+            login.failedToLaunch()
+            return
+        }
+        login.choose()
+        try {
+            pickAccount.launch(AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"),
+                null, null, null, null))
+        } catch (_: android.content.ActivityNotFoundException) {
+            login.failedToLaunch()
+        } catch (_: SecurityException) {
+            login.failedToLaunch()
+        }
     }
 
-    private fun connect(email: String) = perform {
-        requestEmail = email
-        val result = mail.authorize(email)
-        if (result.hasResolution()) {
-            val resolution = result.pendingIntent ?: throw MailFault("authorization_required")
-            consent.launch(IntentSenderRequest.Builder(resolution).build())
-        } else finishConnect(result, email)
-    }
-
-    private suspend fun finishConnect(result: AuthorizationResult, email: String?) {
-        val account = mail.connect(result, email)
-        MailEvents.changed()
-        MailSync.enqueue(this, account.id)
-        noticePermission()
+    @Composable
+    private fun LoginFeedback() {
+        when (val state = login.state) {
+            LoginState.Idle, LoginState.Picking, LoginState.Waiting -> Unit
+            is LoginState.Consent -> LaunchedEffect(state) {
+                try {
+                    login.launched()
+                    consent.launch(IntentSenderRequest.Builder(state.intent).build())
+                } catch (_: android.content.ActivityNotFoundException) {
+                    login.failedToLaunch()
+                } catch (_: SecurityException) {
+                    login.failedToLaunch()
+                }
+            }
+            LoginState.Connected -> LaunchedEffect(state) {
+                login.dismiss()
+                noticePermission()
+            }
+            LoginState.Authorizing, LoginState.Verifying -> AlertDialog(
+                onDismissRequest = {},
+                title = { Text(stringResource(if (state == LoginState.Verifying) R.string.login_verifying
+                    else R.string.login_authorizing)) },
+                text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+                confirmButton = {}
+            )
+            is LoginState.Failure -> AlertDialog(
+                onDismissRequest = login::dismiss,
+                title = { Text(stringResource(R.string.login_failed)) },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(stringResource(state.message))
+                        state.status?.let { Text(stringResource(R.string.login_status, it)) }
+                        if (state.setup) {
+                            Text(stringResource(R.string.login_setup))
+                            val fingerprint = remember { signingFingerprint(this@MainActivity) }
+                            if (fingerprint != null) SelectionContainer {
+                                Text("\u200E$packageName\n\u200ESHA-1  $fingerprint", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        login.dismiss()
+                        selectGoogle()
+                    }) { Text(stringResource(R.string.login_retry)) }
+                },
+                dismissButton = { TextButton(onClick = login::dismiss) { Text(stringResource(R.string.cancel)) } }
+            )
+        }
     }
 
     private fun perform(block: suspend () -> Unit) {
@@ -758,7 +806,7 @@ class MainActivity : FragmentActivity() {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = { ruleAccount = account }) { Text(stringResource(R.string.trusted_targets)) }
                     TextButton(onClick = { labelAccount = account }) { Text(stringResource(R.string.new_label)) }
-                    TextButton(onClick = { connect(account.email) }) { Text(stringResource(R.string.reauthorize)) }
+                    TextButton(onClick = { login.selected(mail, account.email) }) { Text(stringResource(R.string.reauthorize)) }
                     TextButton(onClick = { unlink = account }) { Text(stringResource(R.string.unlink)) }
                     if (mail.pushConfigured()) {
                         TextButton(onClick = { perform {

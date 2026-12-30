@@ -77,4 +77,20 @@
     <string name="sender">Exact sender address</string>
     <string name="rule_help">Add a destination you trust and the sender that issues its codes. Autofill checks both.</string>
     <string name="invalid_target">Enter a valid sender and an installed, trusted target.</string>
+    <string name="login_authorizing">Requesting Gmail access…</string>
+    <string name="login_verifying">Checking your Gmail account…</string>
+    <string name="login_failed">Could not connect to Gmail</string>
+    <string name="login_interrupted">Google closed the permission request without completing sign-in. Try again and allow Gmail access.</string>
+    <string name="login_network">Check your internet connection and try again.</string>
+    <string name="login_token">Gmail could not verify this authorization. Select the account again.</string>
+    <string name="login_scope">Grant permission to read, send and manage Gmail messages to connect this account.</string>
+    <string name="login_google_error">Google could not complete sign-in. Check account access and try again.</string>
+    <string name="login_config">Google rejected the app configuration. Check the Android OAuth client for this build.</string>
+    <string name="login_forbidden">Gmail denied access. Check that Gmail API is enabled and that the account is allowed by the project or workspace administrator.</string>
+    <string name="login_missing_account">Please select your Google account again.</string>
+    <string name="login_storage">Could not save the account on this device. Check available storage.</string>
+    <string name="login_play_services">Check that Google Play services are installed, enabled and up to date.</string>
+    <string name="login_retry">Try again</string>
+    <string name="login_status">Error code %1$d</string>
+    <string name="login_setup">For the app developer: register this package and SHA-1 in Google Cloud. In testing mode, add the account to Test users.</string>
 </resources>

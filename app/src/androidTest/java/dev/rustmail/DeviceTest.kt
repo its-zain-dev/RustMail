@@ -32,6 +32,27 @@ class DeviceTest {
         assertNull(matchingRule(rules + web.copy(account = "account-b"), CHROME, CHROME_CERT, "login.example.org", "https"))
     }
 
+    @Test fun interruptedGoogleConsentSurvivesActivityRecreation() {
+        androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val login = androidx.lifecycle.ViewModelProvider(activity)[GoogleLogin::class.java]
+                login.launched()
+                login.consent(activity.mail, ok = false, intent = null)
+            }
+            scenario.recreate()
+            scenario.onActivity { activity ->
+                val login = androidx.lifecycle.ViewModelProvider(activity)[GoogleLogin::class.java]
+                assertEquals(R.string.login_interrupted, (login.state as LoginState.Failure).message)
+                login.dismiss()
+                assertEquals(LoginState.Idle, login.state)
+                login.choose()
+                login.selected(activity.mail, null)
+                assertEquals(R.string.login_missing_account, (login.state as LoginState.Failure).message)
+                assertTrue(signingFingerprint(activity)!!.matches(Regex("([A-F0-9]{2}:){19}[A-F0-9]{2}")))
+            }
+        }
+    }
+
     @Test fun launcherOpensOnNewInstall() {
         androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { assertFalse(it.isFinishing) }

@@ -77,4 +77,20 @@
     <string name="sender">عنوان المرسل الكامل</string>
     <string name="rule_help">أضف الجهة التي تثق بها وعنوان المرسل الذي يصدر رموزها. تتحقق التعبئة التلقائية من الاثنين.</string>
     <string name="invalid_target">أدخل عنوان مرسل صالحًا وجهة موثوقة ومثبّتة.</string>
+    <string name="login_authorizing">جارٍ طلب صلاحية الوصول إلى Gmail…</string>
+    <string name="login_verifying">جارٍ التحقق من حساب Gmail…</string>
+    <string name="login_failed">تعذّر ربط حساب Gmail</string>
+    <string name="login_interrupted">انتهى طلب موافقة Google قبل اكتمال تسجيل الدخول. أعد المحاولة واسمح بالوصول إلى Gmail.</string>
+    <string name="login_network">تحقق من اتصال الإنترنت ثم أعد المحاولة.</string>
+    <string name="login_token">تعذّر التحقق من تفويض Gmail. اختر الحساب مرة أخرى.</string>
+    <string name="login_scope">لربط الحساب، امنح التطبيق صلاحية قراءة رسائل Gmail وإرسالها وإدارتها.</string>
+    <string name="login_google_error">تعذّر إكمال تسجيل الدخول عبر Google. تحقق من صلاحية الحساب وأعد المحاولة.</string>
+    <string name="login_config">رفضت Google إعدادات التطبيق. تحقق من عميل Android في إعدادات OAuth لهذه النسخة.</string>
+    <string name="login_forbidden">رفض Gmail الوصول. تحقق من تفعيل Gmail API والسماح للحساب في المشروع أو من مشرف المؤسسة.</string>
+    <string name="login_missing_account">اختر حساب Google مرة أخرى للمتابعة.</string>
+    <string name="login_storage">تعذّر حفظ الحساب على الجهاز. تحقق من مساحة التخزين المتاحة.</string>
+    <string name="login_play_services">تأكد من تثبيت خدمات Google Play وتفعيلها وتحديثها.</string>
+    <string name="login_retry">إعادة المحاولة</string>
+    <string name="login_status">رمز الخطأ %1$d</string>
+    <string name="login_setup">للمطوّر: سجّل اسم الحزمة وبصمة SHA-1 أدناه في Google Cloud، وأضف الحساب إلى Test users إذا كان المشروع في وضع الاختبار.</string>
 </resources>

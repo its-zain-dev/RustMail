@@ -2,12 +2,23 @@
 
 ## تسجيل الدخول وتفويض Gmail
 
-1. أنشئ مشروع Google Cloud وفعّل Gmail API وPub/Sub API وFirebase Cloud Messaging API. أضف Firebase إلى **المشروع نفسه** الذي يملك موضوع Watch.
-2. في Google Auth Platform اضبط Branding وAudience وData Access. أضف حسابات اختبار حقيقية واطلب النطاق `https://www.googleapis.com/auth/gmail.modify`. يستخدمه التطبيق للقراءة والإرسال وتعديل صندوق البريد. اعتمد نوع تطبيق Email client في وثائق المراجعة.
-3. أنشئ OAuth client من نوع Android بالحزمة `dev.rustmail` وبصمة SHA-1 لشهادة APK المراد تجربته. استخرج بصمة التصحيح عبر `./gradlew :app:signingReport`. أضف عميلًا لبصمة **Play App Signing** قبل اختبار نسخة مثبّتة من المتجر. تسجيل OAuth لحزمة Android لا يتطلب سرًا في APK.
-4. أنشئ OAuth client من نوع Web للحصول على Google ID token الذي يثبت هوية مالك الحساب عند تسجيل جهازه لدى خدمة الترحيل. استخدم **معرّف** العميل في التطبيق والخادم. يحتفظ Google Play Services بصلاحية Gmail الخاصة بالجهاز ولا يتلقى الترحيل رمز Gmail.
+يكفي لتسجيل الدخول مشروع Google Cloud واحد وعميل OAuth من نوع Android. لا تحتاج إلى Firebase أو معرّف عميل Web لفتح صندوق الوارد.
+
+1. فعّل [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) في المشروع.
+2. في Google Auth Platform أكمل [Branding](https://console.cloud.google.com/auth/branding) واضبط [Audience](https://console.cloud.google.com/auth/audience). لمشروع External في وضع Testing، أضف الحساب الذي ستختاره على الهاتف إلى Test users.
+3. في [Data Access](https://console.cloud.google.com/auth/scopes) أضف النطاق `https://www.googleapis.com/auth/gmail.modify`. يستخدمه التطبيق للقراءة والإرسال وتعديل صندوق البريد. اعتمد نوع تطبيق Email client في وثائق المراجعة.
+4. من [Clients](https://console.cloud.google.com/auth/clients) أنشئ عميل Android بالحزمة `dev.rustmail` وبصمة SHA-1 لشهادة **النسخة المثبتة**. لا يتطلب تسجيل عميل Android وضع سرّ في APK.
+5. أعد محاولة الدخول ووافق على صلاحية Gmail. يتحقق التطبيق من تطابق حساب Gmail مع الحساب المختار قبل حفظه على الجهاز.
+
+### إذا لم يكتمل تسجيل الدخول
+
+- في أخطاء الإعداد يعرض التطبيق الحزمة وبصمة SHA-1. طابق القيمتين مع عميل Android، خصوصًا عند رمز Google رقم 10. يمكن قراءة البصمة أيضًا بالأمر `apksigner verify --print-certs RustMail.apk`.
+- قد يولّد GitHub Actions مفتاح تصحيح مختلفًا في كل بناء. لنسخة تطوير محلية نفّذ `./gradlew :app:signingReport`. أضف عميلًا منفصلًا لبصمة **Play App Signing** قبل اختبار نسخة المتجر.
+- عند رفض الوصول من Google راجع قائمة مستخدمي الاختبار وسياسات المؤسسة. عند ظهور 403 من Gmail راجع تفعيل الواجهة والصلاحيات وحدود الاستخدام. لا تشارك رموز الوصول أو البريد الشخصي عند إرسال تقرير خطأ.
 
 ## FCM وPub/Sub
+
+للإشعارات الفورية فعّل Pub/Sub API وFirebase Cloud Messaging API. أضف Firebase إلى **المشروع نفسه** الذي يملك موضوع Watch. أنشئ عميل OAuth من نوع Web للحصول على Google ID token الذي يثبت هوية مالك الحساب عند تسجيل جهازه لدى خدمة الترحيل. استخدم **معرّف** العميل في التطبيق والخادم. يحتفظ Google Play Services بصلاحية Gmail الخاصة بالجهاز ولا يتلقى الترحيل رمز Gmail.
 
 في Firebase، سجّل تطبيق Android للحزمة نفسها وأضف بصمات التوقيع اللازمة. اقرأ القيم العامة الأربعة من صفحة إعدادات تطبيق Firebase أو من `google-services.json`. يهيئ التطبيق Firebase برمجيًا من تلك القيم. ضع القيم التالية في `gradle.properties` الخاص بالمستخدم، أو في متغيرات البناء وGitHub Repository Variables.
 
