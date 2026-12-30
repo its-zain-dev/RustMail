@@ -1,0 +1,36 @@
+name: Verify signed Android upgrade
+on:
+  push:
+    branches: [stage-rustmail-022-dfa33cd2]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'its-zain-dev/RustMail' && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify both signed packages
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/previous.apk" https://github.com/its-zain-dev/RustMail/releases/download/v0.2.1-beta.1/RustMail-0.2.1.apk
+          echo "b9ee9fefcc0743eb16ebb62b7b920a1fcf1ac05333e773ec4c252978440a1b46  $RUNNER_TEMP/previous.apk" | sha256sum -c -
+          echo 'dfa33cd2f313fea6741d0f2a097f97a7b58bbe94175bf7e05d1381aa7b8bd8eb  RustMail-0.2.2.apk' | sha256sum -c -
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Enable hardware acceleration on disposable emulator runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash upgrade.sh
