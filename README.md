@@ -1,6 +1,6 @@
 # RustMail
 
-[تحميل RustMail 0.2.0 التجريبي لأجهزة Android](https://github.com/its-zain-dev/RustMail/releases/download/v0.2.0-beta.1/RustMail-0.2.0.apk) · [الإصدارات وبصمات التوقيع](https://github.com/its-zain-dev/RustMail/releases)
+[تحميل RustMail 0.2.1 التجريبي لأجهزة Android](https://github.com/its-zain-dev/RustMail/releases/download/v0.2.1-beta.1/RustMail-0.2.1.apk) · [الإصدارات وبصمات التوقيع](https://github.com/its-zain-dev/RustMail/releases)
 
 للتحديث استخدم APK من سلسلة التوقيع نفسها. ملفات الاختبار في Actions تحمل شهادة مؤقتة تتغيّر بين عمليات البناء، وقد يفشل تسجيل Gmail معها. عند اختلاف التوقيع لا تحذف التطبيق قبل التأكد من حفظ المسودات والبيانات المحلية.
 
